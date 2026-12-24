@@ -5,6 +5,38 @@ Newest entries at the top.
 
 ---
 
+## 2026-12-23: I2S sample rate was ~48.39kHz instead of 48kHz
+
+**Status:** Fixed (branch `claude`). Not yet measured on hardware.
+
+### Symptom
+
+None audible: found by reading the clock config. Target is 48kHz stereo.
+
+### Root cause
+
+`i2s3_init()` in `peripherals/spi.c` used PLLI2S M=8, N=72, R=3 (48MHz
+I2S_CLK) with I2SDIV=15, ODD=1:
+
+    Fs = I2S_CLK / (32 * (2 * I2SDIV + ODD)) = 48MHz / (32 * 31) = 48387Hz
+
+That's ~0.8% fast: pitch shift too small to hear, but a 4-minute song ends
+~2s early. The TLV320DAC3100 also runs its PLL off BCLK (= 32 * Fs), and its
+dividers assume exactly 1.536MHz BCLK; it was getting ~1.548MHz.
+
+### Fix
+
+PLLI2S M=8, N=96, R=5: 16MHz / 8 * 96 = 192MHz VCO (in spec), / 5 = 38.4MHz.
+I2SDIV=12, ODD=1: 38.4MHz / (32 * 25) = 48000Hz exactly. BCLK is now
+exactly 1.536MHz, so the DAC's 1.536MHz * R8 * J8 = 98.304MHz CODEC_CLKIN and
+98.304MHz / (NDAC4 * MDAC4 * DOSR128) = 48kHz now line up.
+
+### Verification
+
+Scope PA15 (I2S WS): should read 48.000kHz (BCLK on PC10: 1.536MHz).
+
+---
+
 ## 2026-12-23: Choppy audio when increasing the mp3 input buffer size
 
 **Status:** Fixed (branch `claude`, commit `3d56332`). Verified on hardware.

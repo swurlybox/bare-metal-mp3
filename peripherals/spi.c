@@ -16,10 +16,24 @@ void i2s3_init(void) {
     /*
         Set up PLLI2S dividers
         PLLI2S ON
-        Set up RCC clock to feed 48MHz to I2S_CLK.
+        Set up RCC clock to feed 38.4MHz to I2S_CLK.
+
+        Clock chain (HSI = 16MHz):
+            VCO in  = HSI / M      = 16MHz / 8   = 2MHz
+            VCO out = VCO in * N   = 2MHz * 96   = 192MHz (spec: 100-432MHz)
+            I2S_CLK = VCO out / R  = 192MHz / 5  = 38.4MHz
+
+        Sample rate (master, MCK output off, 16-bit data in 16-bit channel):
+            Fs = I2S_CLK / (32 * (2 * I2SDIV + ODD))
+               = 38.4MHz / (32 * (2 * 12 + 1)) = 48000Hz exactly
+            BCLK = 32 * Fs = 1.536MHz, which is what the TLV320DAC3100's PLL
+            settings assume (1.536MHz * R8 * J8 = 98.304MHz CODEC_CLKIN).
+
+        (Previously R=3, N=72, I2SDIV=15 -> 48MHz / (32 * 31) = 48387Hz,
+        about 0.8% fast.)
     */
     RCC->PLLI2SCFGR &= ~(0x70007FFFU);  
-    RCC->PLLI2SCFGR |= (0x30001208U);   /* R=3, N=72, M=8 */
+    RCC->PLLI2SCFGR |= (0x50001808U);   /* R=5, N=96, M=8 */
     RCC->CR |= BIT(26);  /* PLLI2S ON */
 
     /* DMA specific configurations: memory / peripheral addresses etc. */
@@ -48,7 +62,7 @@ void i2s3_init(void) {
     I2S3->I2SCFGR |= BIT(9);    /* Master transmit */
     I2S3->I2SPR |= BIT(8);      /* I2SODD = 1 */
     I2S3->I2SPR &= ~(0xFFU);
-    I2S3->I2SPR |= (15U);       /* I2SDIV = 15 */
+    I2S3->I2SPR |= (12U);       /* I2SDIV = 12 -> Fs = 48kHz */
     I2S3->CR2 |= BIT(1);        /* DMATXIE enable*/
     
     /* check status of dma and i2s */
