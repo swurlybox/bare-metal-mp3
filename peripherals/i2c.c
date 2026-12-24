@@ -61,7 +61,7 @@ void i2c1_init() {
 
     /* NOTE: Enable DMA eventually. */
     I2C1->CR2 &= ~(0b111111U);
-    I2C1->CR2 |= 0b10000U;      /* frequencyi */
+    I2C1->CR2 |= 0b10000U;      /* frequency */
     
     /* 
     sm mode wants 100khz, which is 10000ns period
