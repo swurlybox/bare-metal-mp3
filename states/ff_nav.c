@@ -6,6 +6,7 @@
 #include "device_drivers/SSD1306/ssd1306_driver.h"
 
 #include "audio_playback.h"     /* for state transition to audio_playback */
+#include "mp3_check.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -39,8 +40,8 @@ static void ff_nav_down();
 static void ff_nav_select(); /* if we select a file, pull up metadata submenu*/
 static void ff_nav_cancel();
 
-/* NOTE: Can't rely on file-extension to determine if its an MP3 file. 
-    But for now we'll do that for simplicity, even if it is wrong.
+/* Validates the file's frame headers, not just its extension, and checks
+    it matches what playback supports (see states/mp3_check.h).
     0 on success, non-zero on error.  */
 static int check_is_mp3_file(const char *str);
 
@@ -236,12 +237,14 @@ static void ff_nav_down() {
 }
 
 static int check_is_mp3_file(const char *filename) {
-    /* check the filename ends in a .mp3 extension */
-    /* compare the memory addresses to see if .mp3 is indeed at the end. */
-    if (strstr(filename, ".mp3") == filename + (strlen(filename) - 4)) {
-        printf("%s is mp3 file!\n", filename);
+    /* Borrow the playback input buffer as scratch space: we're in the
+        filesystem navigation state, so nothing is decoding right now. */
+    mp3_check_t res = mp3_check_file(filename, audio_player.input_buf,
+        INPUT_BUF_SIZE);
+    if (res == MP3_OK) {
+        printf("%s is a playable mp3 file!\r\n", filename);
         return 0;
     }
-    printf("%s is not an mp3 file!\n", filename);
+    printf("%s rejected: %s\r\n", filename, mp3_check_str(res));
     return -1;
 }

@@ -1,0 +1,204 @@
+#include "mp3_check.h"
+#include "device_drivers/fatfs_module/ff.h"
+
+#include <stdint.h>
+#include <string.h>
+
+/* Number of consecutive frame headers that must line up before we believe
+    a sync is real. 0xFFE shows up by chance in random data (album art JPEGs
+    are full of it), so a single plausible header proves very little. */
+#define SYNC_FRAMES     (3)
+
+#define ID3V2_HDR_LEN   (10)
+
+/* Frame header layout (4 bytes):
+    AAAAAAAA AAABBCCD EEEEFFGH IIJJKLMM
+    A sync (11 bits, all 1)   B version   C layer      D protection
+    E bitrate index           F sample rate index      G padding
+    I channel mode (11 = mono) */
+#define HDR_VERSION(h)  (((h)[1] >> 3) & 0x3U)  /* 3=MPEG1 2=MPEG2 0=MPEG2.5 */
+#define HDR_LAYER(h)    (((h)[1] >> 1) & 0x3U)  /* 1=Layer III */
+#define HDR_BITRATE(h)  (((h)[2] >> 4) & 0xFU)
+#define HDR_SRATE(h)    (((h)[2] >> 2) & 0x3U)
+#define HDR_PADDING(h)  (((h)[2] >> 1) & 0x1U)
+#define HDR_CHMODE(h)   (((h)[3] >> 6) & 0x3U)
+
+#define VERSION_MPEG1   (3U)
+#define LAYER_III       (1U)
+#define CHMODE_MONO     (3U)
+
+/* Layer III bitrates in kbps, indexed by HDR_BITRATE. 0 = free format and
+    15 = invalid; both rejected. */
+static const uint16_t bitrate_mpeg1[16] = {
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
+};
+static const uint16_t bitrate_mpeg2[16] = {   /* MPEG-2 and MPEG-2.5 */
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
+};
+/* MPEG-1 sample rates; MPEG-2 halves these, MPEG-2.5 quarters them. */
+static const uint32_t srate_mpeg1[3] = { 44100, 48000, 32000 };
+
+/* Pipeline constraint: the I2S clock is configured for 48kHz. */
+#define REQUIRED_SRATE  (48000U)
+
+/* Returns the length in bytes of the frame starting at h, or 0 if h is not
+    a valid Layer III frame header. */
+static uint32_t frame_length(const unsigned char *h) {
+    if (h[0] != 0xFFU || (h[1] & 0xE0U) != 0xE0U) {
+        return 0;   /* no sync */
+    }
+    uint32_t ver = HDR_VERSION(h);
+    uint32_t br_idx = HDR_BITRATE(h);
+    uint32_t sr_idx = HDR_SRATE(h);
+    if (ver == 1U || HDR_LAYER(h) != LAYER_III || sr_idx == 3U) {
+        return 0;   /* reserved version, not Layer III, reserved rate */
+    }
+
+    uint32_t kbps = (ver == VERSION_MPEG1) ? bitrate_mpeg1[br_idx]
+                                           : bitrate_mpeg2[br_idx];
+    if (kbps == 0) {
+        return 0;   /* free format or invalid bitrate */
+    }
+
+    uint32_t srate = srate_mpeg1[sr_idx];
+    if (ver == 2U) {
+        srate /= 2U;    /* MPEG-2 */
+    } else if (ver == 0U) {
+        srate /= 4U;    /* MPEG-2.5 */
+    }
+
+    /* Layer III: 1152 samples/frame (MPEG-1) or 576 (MPEG-2/2.5).
+        bytes = samples/8 * bitrate / sample_rate + padding */
+    uint32_t coeff = (ver == VERSION_MPEG1) ? 144U : 72U;
+    return coeff * kbps * 1000U / srate + HDR_PADDING(h);
+}
+
+/* Two headers belong to the same stream if sync/version/layer and sample
+    rate match. (Bitrate, padding and channel mode may legally differ.) */
+static int same_stream(const unsigned char *a, const unsigned char *b) {
+    return (a[1] & 0xFEU) == (b[1] & 0xFEU) &&
+           (a[2] & 0x0CU) == (b[2] & 0x0CU);
+}
+
+/* Look for SYNC_FRAMES consecutive frames starting at buf[off].
+    Returns 1 if the whole chain checks out inside the buffer. */
+static int chain_ok(const unsigned char *buf, uint32_t len, uint32_t off) {
+    uint32_t pos = off;
+    for (int i = 0; i < SYNC_FRAMES; i++) {
+        if (pos + 4U > len) {
+            return 0;   /* ran out of buffer before confirming */
+        }
+        uint32_t flen = frame_length(buf + pos);
+        if (flen == 0 || !same_stream(buf + off, buf + pos)) {
+            return 0;
+        }
+        pos += flen;
+    }
+    return 1;
+}
+
+/* Size of the ID3v2 tag at the start of the file (header, body and
+    optional footer), or 0 if there is none. */
+static uint32_t id3v2_size(const unsigned char *h) {
+    if (h[0] != 'I' || h[1] != 'D' || h[2] != '3') {
+        return 0;
+    }
+    /* size is "syncsafe": 4 bytes of 7 bits each, top bits must be 0. */
+    if ((h[6] | h[7] | h[8] | h[9]) & 0x80U) {
+        return 0;   /* malformed, treat as no tag and let the scan cope */
+    }
+    uint32_t size = ((uint32_t) h[6] << 21) | ((uint32_t) h[7] << 14) |
+                    ((uint32_t) h[8] << 7)  |  (uint32_t) h[9];
+    uint32_t footer = (h[5] & 0x10U) ? ID3V2_HDR_LEN : 0U;
+    return ID3V2_HDR_LEN + size + footer;
+}
+
+static char lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
+}
+
+/* Case-insensitive ".mp3" suffix check, safe for short names. */
+static int has_mp3_extension(const char *name) {
+    static const char ext[] = ".mp3";
+    size_t n = strlen(name);
+    if (n < sizeof(ext) - 1U) {
+        return 0;
+    }
+    const char *tail = name + n - (sizeof(ext) - 1U);
+    for (size_t i = 0; i < sizeof(ext) - 1U; i++) {
+        if (lower(tail[i]) != ext[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+mp3_check_t mp3_check_file(const char *path, unsigned char *scratch,
+    unsigned int scratch_len) {
+    /* static: FIL embeds a 512-byte sector buffer, too big for the stack of
+        a button callback. Only used here, never concurrently. */
+    static FIL file;
+    UINT count = 0;
+    mp3_check_t res = MP3_ERR_NO_FRAMES;
+
+    /* cheap filter first: don't touch the card for obvious non-mp3s. */
+    if (!has_mp3_extension(path)) {
+        return MP3_ERR_EXTENSION;
+    }
+    if (scratch_len < ID3V2_HDR_LEN || f_open(&file, path, FA_READ) != FR_OK) {
+        return MP3_ERR_IO;
+    }
+
+    /* 1) skip the ID3v2 tag, if any. It can be hundreds of KB with album
+        art, so seek past it rather than scanning through it. */
+    if (f_read(&file, scratch, ID3V2_HDR_LEN, &count) != FR_OK ||
+        count != ID3V2_HDR_LEN) {
+        res = MP3_ERR_IO;
+        goto done;
+    }
+    if (f_lseek(&file, id3v2_size(scratch)) != FR_OK) {
+        res = MP3_ERR_IO;
+        goto done;
+    }
+
+    /* 2) read the start of the audio and scan for a confirmed frame. */
+    if (f_read(&file, scratch, scratch_len, &count) != FR_OK) {
+        res = MP3_ERR_IO;
+        goto done;
+    }
+    for (uint32_t off = 0; off + 4U <= count; off++) {
+        if (!chain_ok(scratch, count, off)) {
+            continue;
+        }
+
+        /* 3) it's an mp3; now check the pipeline can actually play it. */
+        const unsigned char *h = scratch + off;
+        if (HDR_VERSION(h) != VERSION_MPEG1) {
+            res = MP3_ERR_NOT_MPEG1;
+        } else if (srate_mpeg1[HDR_SRATE(h)] != REQUIRED_SRATE) {
+            res = MP3_ERR_SAMPLE_RATE;
+        } else if (HDR_CHMODE(h) == CHMODE_MONO) {
+            res = MP3_ERR_MONO;
+        } else {
+            res = MP3_OK;
+        }
+        break;
+    }
+
+done:
+    f_close(&file);
+    return res;
+}
+
+const char *mp3_check_str(mp3_check_t res) {
+    switch (res) {
+    case MP3_OK:              return "ok";
+    case MP3_ERR_EXTENSION:   return "not a .mp3 file";
+    case MP3_ERR_IO:          return "file read error";
+    case MP3_ERR_NO_FRAMES:   return "no valid mp3 frames";
+    case MP3_ERR_NOT_MPEG1:   return "unsupported: not MPEG-1";
+    case MP3_ERR_SAMPLE_RATE: return "unsupported: not 48kHz";
+    case MP3_ERR_MONO:        return "unsupported: mono";
+    }
+    return "unknown";
+}
