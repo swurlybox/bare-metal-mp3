@@ -14,6 +14,7 @@
 #include "peripherals/dma.h"    
 
 #include <stdio.h>
+#include <string.h>
 
 #define FREE    (0)
 #define DATA_R  (1)
@@ -98,9 +99,58 @@ static void pause_play(void *args) {
     }
 }
 
+/* reset the streaming input buffer and decoder, e.g. on open or rewind. */
+static void input_reset(void) {
+    audio_player.buf_pos = 0;
+    audio_player.buf_len = 0;
+    audio_player.eof = 0;
+    mp3dec_init(&audio_player.mp3d);
+}
+
+/* Top up input_buf with at most REFILL_CHUNK new bytes from the file.
+
+    Unread bytes are kept; only the space freed by decoded frames is
+    refilled. Since the file is only ever read forward, in multiples of 512
+    bytes, every f_read starts on a sector boundary and FatFs can transfer
+    whole sectors straight into our buffer (one CMD18), with no re-reads. */
+static int input_refill(void) {
+    audio_player_t *ap = &audio_player;
+    if (ap->eof) {
+        return 0;
+    }
+
+    /* compact: slide unread bytes to the front when tail space runs low. */
+    if (INPUT_BUF_SIZE - ap->buf_len < REFILL_CHUNK && ap->buf_pos > 0) {
+        memmove(ap->input_buf, ap->input_buf + ap->buf_pos,
+            ap->buf_len - ap->buf_pos);
+        ap->buf_len -= ap->buf_pos;
+        ap->buf_pos = 0;
+    }
+
+    unsigned int space = INPUT_BUF_SIZE - ap->buf_len;
+    if (space > REFILL_CHUNK) {
+        space = REFILL_CHUNK;
+    }
+    space &= ~511U; /* whole sectors only, to stay sector-aligned */
+    if (space == 0) {
+        return 0;
+    }
+
+    unsigned int count = 0;
+    if (f_read(&ap->mp3_file, ap->input_buf + ap->buf_len, space, &count)
+        != FR_OK) {
+        printf("failed to read chunk from file\r\n");
+        return -1;
+    }
+    ap->buf_len += count;
+    if (count < space) {
+        ap->eof = 1;
+    }
+    return 0;
+}
+
 void audio_playback_main(void *args) {
     (void) args;
-    static pcm_t *ap_ptr = &audio_player.pcm0;
     static char *enter_txt = "Enter Audio Playback";
     static char *select_txt = "Select: Pause/Play";
     static char *cancel_txt = "Cancel: Back to filesystem";
@@ -115,7 +165,7 @@ void audio_playback_main(void *args) {
             printf("couldn't open file\r\n");
             return;
         }
-        mp3dec_init(&audio_player.mp3d);
+        input_reset();
         printf("audio player struct initialized\r\n");
 
         /* hook buttons to pause/play */
@@ -128,7 +178,6 @@ void audio_playback_main(void *args) {
         /* initialize audio_player*/
         audio_player.pcm0.status = DATA_R;
         audio_player.pcm1.status = DATA_R;
-        audio_player.dma_ptr = &audio_player.pcm0;
 
         /* since our context can only be in a single state (just the way
             I've set this up right now), we may have to interweave the media
@@ -156,82 +205,55 @@ void audio_playback_main(void *args) {
         return; /* priority to handle the button first */
     }
 
-    /* TODO: implement the audio processing pipeline. but first, initialize
-        all the necessary peripherals beforehand. */
-    
-    /* dma_ptr is the block that DMA (the consumer) is currently processing.*/
-    /* audio_ptr is the block that the pipeline (the producer) is currently
-        processing. */
     if (play_state == PAUSED) {
         return;
     }
 
+    /* The producer always writes into the buffer the DMA is NOT currently
+        playing: CT (S7CR bit 19) = 1 means DMA is reading M1 (pcm1). */
+    pcm_t *ap_ptr = (DMA1->S7CR & BIT(19)) ? &audio_player.pcm0
+                                           : &audio_player.pcm1;
 
-    /* take the open file and read in a chunk to the input buf, keep 
-        track of the original position. */
-    unsigned long pos = 0;
-    unsigned int count = 0;
-
-    /* if the chunk that ap_ptr is currently pointing to is still in use,
-        skip. */
-    if(ap_ptr->status == DATA_R) {
+    /* if that block still holds samples that haven't been played, skip. */
+    if (ap_ptr->status == DATA_R) {
         return;
     }
-    
-    //printf("start read data\r\n");
 
-    /* reading a chunk from the file into input buf */
-    pos = f_tell(&audio_player.mp3_file);
-    if (f_read(&audio_player.mp3_file, audio_player.input_buf, INPUT_BUF_SIZE, 
-        &count) != FR_OK) {
-        printf("failed to read chunk from file\r\n");
+    /* keep the input buffer topped up (bounded read, sector-aligned). */
+    if (input_refill() != 0) {
         return;
-    };
+    }
 
-    //printf("end read data\r\n");
+    unsigned int avail = audio_player.buf_len - audio_player.buf_pos;
 
-    if (count == 0) {
-        /* probably EOF, so we want to pause our DMA and set file pointer
-            back to 0. */
+    /* decode one frame from wherever we left off in the input buffer. */
+    int samples = mp3dec_decode_frame(&audio_player.mp3d,
+        audio_player.input_buf + audio_player.buf_pos, (int) avail,
+        ap_ptr->arr, &audio_player.info);
+    unsigned int used = (unsigned int) audio_player.info.frame_bytes;
+
+    if (used > 0) {
+        /* consume the frame (or the skipped id3/garbage bytes). */
+        audio_player.buf_pos += used;
+        if (samples > 0) {
+            /* successful decode: hand the block to the DMA. */
+            ap_ptr->status = DATA_R;
+        }
+        return;
+    }
+
+    /* frame_bytes == 0: not enough data for a full frame. */
+    if (audio_player.eof) {
+        /* end of song: pause, rewind, reset. */
         pause_play(NULL);
         f_lseek(&audio_player.mp3_file, 0);
-        return;
+        input_reset();
+    } else if (audio_player.buf_pos == 0 &&
+        INPUT_BUF_SIZE - audio_player.buf_len < 512) {
+        /* buffer can't take another sector and still no frame: junk,
+            drop it and move on (otherwise refill could never progress). */
+        printf("no frame in buffer, skipping\r\n");
+        audio_player.buf_pos = audio_player.buf_len;
     }
-    //printf("start decoding\r\n");
-
-    /* decode the chunk and place it in whatever the producer is pointing to */
-    int samples = mp3dec_decode_frame(&audio_player.mp3d,
-        audio_player.input_buf, INPUT_BUF_SIZE, ap_ptr->arr,
-        &audio_player.info);
-    //printf("end decoding\r\n");
-    if (samples > 0 && audio_player.info.frame_bytes > 0) {
-        /* successful decode: set the current block as DATA_R, then switch
-            the pointer to the other block. */
-        //printf("successful decode\r\n");
-
-        /* advance pointer by number of bytes read. */
-        ap_ptr->status = DATA_R;
-        if (ap_ptr == &audio_player.pcm0) {
-            ap_ptr = &audio_player.pcm1;
-        } else {
-            ap_ptr = &audio_player.pcm0;
-        }
-        f_lseek(&audio_player.mp3_file, pos + (unsigned long)
-            audio_player.info.frame_bytes);
-    }
-    else if (samples == 0 && audio_player.info.frame_bytes > 0) {
-        /* no valid samples, probably id3 metadata, skip it. */
-        // printf("metadata\r\n");
-        f_lseek(&audio_player.mp3_file, pos + (unsigned long) 
-            audio_player.info.frame_bytes);
-    } else {
-        printf("insufficient data\r\n");
-        /* samples > 0 && frame_bytes == 0 or samples == 0 && frame_bytes ==0*/
-        /* insufficient data */
-        return;
-    }
-
-    /* TODO: Test DMA interrupts?*/
-
-    /* on pause, disable i2s. */
+    /* otherwise the next call's refill will supply more bytes. */
 }

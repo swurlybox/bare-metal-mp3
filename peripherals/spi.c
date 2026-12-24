@@ -83,19 +83,16 @@ void DMA1_Stream7_Handler(void) {
     audio processing pipeline can keep up? TEST: */
     DMA1->HIFCR |= BIT(27); /* clear interrupt flag */
     /* triggered when tx transaction has completed */ 
-    /* set dmaptr->status to FREE, then switch dmaptr to other pcm */
-    audio_player.dma_ptr->status = FREE;
-    if (audio_player.dma_ptr == &audio_player.pcm0) {
-        audio_player.dma_ptr = &audio_player.pcm1;
+    /* In double-buffer mode the hardware has already flipped CT (bit 19) to
+        the buffer it is now playing, so the one it just finished is the
+        other one. Asking the hardware (instead of tracking a software
+        pointer) means we can never drift out of sync with the DMA, e.g.
+        after pausing or re-entering the playback state. */
+    if (DMA1->S7CR & BIT(19)) {
+        audio_player.pcm0.status = FREE;    /* now playing M1, M0 done */
     } else {
-        audio_player.dma_ptr = &audio_player.pcm0;
+        audio_player.pcm1.status = FREE;    /* now playing M0, M1 done */
     }
-    /*
-    if(audio_player.dma_ptr->status == FREE) {
-        // dma consumption faster than producer.
-        printf("faster than producer\r\n");
-    }
-    */
 }
 
 
