@@ -1,3 +1,17 @@
+> **Disclaimer: AI-assisted branch.**
+> This `claude` branch was debugged and partly implemented with the help of
+> Claude (Anthropic's AI assistant). The statement below about "no AI" applies
+> to the `main` branch, which is kept as the original, hand-written project.
+>
+> Work done with Claude on this branch:
+> - Root-caused and fixed choppy audio playback (streaming mp3 input buffer,
+>   DMA double-buffer sync via the CT bit). See `DEBUG_LOG.md`.
+> - Replaced the extension-only mp3 check with frame-header validation
+>   (`states/mp3_check.c`).
+>
+> Commits made with Claude carry a `Co-Authored-By: Claude` trailer; compare
+> against `main` with `git log main..claude` / `git diff main..claude`.
+
 # General Info
 
 From blinky to MP3 player. I wanted to learn bare-metal programming on STM32,
