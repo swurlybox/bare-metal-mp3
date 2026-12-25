@@ -5,6 +5,53 @@ Newest entries at the top.
 
 ---
 
+## 2026-12-25: Buttons unresponsive during playback
+
+**Status:** Fix committed (branch `claude`). Needs hardware confirmation.
+
+### Symptom
+
+During single-file playback none of the buttons responded: couldn't pause or
+move along the new control bar.
+
+### Root cause
+
+Debounce sampling ran in `buttons_listen()` from the main loop: one sample
+each time the main loop came around and the button's 5ms timer had expired;
+a press counts only after 10 consecutive samples all see the new level.
+
+During playback one mp3 frame decode takes most of a 24ms frame at 44MHz,
+so the main loop reached `buttons_listen()` roughly once per frame. Samples
+arrived ~25ms apart, 10 samples took ~250ms, and a normal tap was released
+before the 10th sample: mixed samples, press discarded.
+
+The original code hid this for Select only, by skipping the decode while
+Select was bouncing (`if (button_arr[SELECT].state == BOUNCING) return;`).
+Playlist step 1 removed that check (with Left/Right now used during
+playback, stalling decode on every press would cause dropouts), which
+exposed the underlying problem for every button.
+
+### Fix
+
+Debounce sampling moved into the 1ms SysTick interrupt (every 5ms, via the
+new `systick_set_callback()`); the algorithm is unchanged. `buttons_listen()`
+now only dispatches confirmed CHANGED events to the handlers, so slow
+handlers (SD, display) still run in the main loop. `BUTTON.value` is now
+`volatile` (written by the ISR), and the per-button software timers are gone.
+
+### Lessons learned
+
+- Time-critical sampling doesn't belong in a main loop whose iteration time
+  depends on other work. Do it in an interrupt; let the main loop consume
+  the results.
+- A workaround that special-cases one input (Select) is a hint that the
+  mechanism itself is fragile.
+- Side observation: the main loop being almost fully occupied by decoding
+  confirms there's little CPU headroom at 44MHz (see clock follow-up in the
+  choppy-audio entry).
+
+---
+
 ## 2026-12-23: I2S sample rate was ~48.39kHz instead of 48kHz
 
 **Status:** Fixed (branch `claude`). Not yet measured on hardware.

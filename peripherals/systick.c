@@ -23,8 +23,18 @@ void systick_init(uint32_t ticks) {
 }
 
 static volatile uint32_t s_ticks;
+static void (*tick_callback)(void) = NULL;
+
+/* Run cb from the SysTick interrupt every millisecond. Keep it short. */
+void systick_set_callback(void (*cb)(void)) {
+    tick_callback = cb;
+}
+
 void SysTick_Handler(void) {    /* Systick interrupt handler. */
     s_ticks++;
+    if (tick_callback) {
+        tick_callback();
+    }
 }
 
 uint32_t get_s_ticks(void) {

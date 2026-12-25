@@ -17,7 +17,7 @@
 
 static void df_hdlr(void *ctx);
 static void button_exti_config(uint16_t pin);
-static void buttons_timer_init();
+static void buttons_tick(void);
 
 /* NOTE: Change size and contents to add more buttons. */
 #define ARR_SIZE        (6)
@@ -26,12 +26,12 @@ static void buttons_timer_init();
 
 /* Pin to button mapping: up, down, left, right, select, cancel */
 BUTTON button_arr[ARR_SIZE] = {
-    {PIN('A', 0), HIGH, IDLE, 0, 0, DEF_THRESH, {0}, df_hdlr, df_hdlr},
-    {PIN('A', 1), HIGH, IDLE, 0, 0, DEF_THRESH, {0}, df_hdlr, df_hdlr},
-    {PIN('B', 2), HIGH, IDLE, 0, 0, DEF_THRESH, {0}, df_hdlr, df_hdlr},
-    {PIN('B', 3), HIGH, IDLE, 0, 0, DEF_THRESH, {0}, df_hdlr, df_hdlr},
-    {PIN('A', 4), HIGH, IDLE, 0, 0, DEF_THRESH, {0}, df_hdlr, df_hdlr},
-    {PIN('A', 5), HIGH, IDLE, 0, 0, DEF_THRESH, {0}, df_hdlr, df_hdlr}
+    {PIN('A', 0), HIGH, IDLE, 0, 0, DEF_THRESH, df_hdlr, df_hdlr},
+    {PIN('A', 1), HIGH, IDLE, 0, 0, DEF_THRESH, df_hdlr, df_hdlr},
+    {PIN('B', 2), HIGH, IDLE, 0, 0, DEF_THRESH, df_hdlr, df_hdlr},
+    {PIN('B', 3), HIGH, IDLE, 0, 0, DEF_THRESH, df_hdlr, df_hdlr},
+    {PIN('A', 4), HIGH, IDLE, 0, 0, DEF_THRESH, df_hdlr, df_hdlr},
+    {PIN('A', 5), HIGH, IDLE, 0, 0, DEF_THRESH, df_hdlr, df_hdlr}
 };
 
 void user_input_init() { 
@@ -42,76 +42,81 @@ void user_input_init() {
     button_exti_config(PIN('A', 4));    /* select button    */
     button_exti_config(PIN('A', 5));    /* cancel button    */ 
 
-    buttons_timer_init();
+    systick_set_callback(buttons_tick);  /* debounce sampling */
 }
 
-/* Triggers actions depending on the state of each button. */
+/* Debounce sampling, run from the SysTick interrupt every DEF_TIMER_MS.
+
+    This used to run from buttons_listen() in the main loop, so its sampling
+    rate depended on how often the main loop came around. During audio
+    playback a single mp3 frame decode takes most of a 24ms frame, so samples
+    arrived ~25ms apart instead of 5ms, a press needed ~250ms of holding to
+    collect 10 consistent samples, and ordinary taps were thrown away.
+    Running it from SysTick keeps the timing exact no matter how busy the
+    main loop is. The algorithm itself is unchanged. */
+static void buttons_tick(void) {
+    static uint8_t ms = 0;
+    BUTTON *button;
+    uint8_t raw_signal;
+
+    if (++ms < DEF_TIMER_MS) {
+        return;
+    }
+    ms = 0;
+
+    for (int i = 0; i < ARR_SIZE; i++) {
+        button = &button_arr[i];
+        if (button->state != BOUNCING) {
+            continue;
+        }
+
+        raw_signal = gpio_read(button->pin);
+        button->counter++;
+
+        /* The new value is different from the old value, so that is one
+            step towards a valid change in state. */
+        if (raw_signal != button->value) {
+            button->sum++;
+        }
+
+        /* Once we've collected enough samples, check the sum. */
+        if (button->counter >= button->threshold) {
+            /* All samples matched the old value: either the press was
+                shorter than the sampling period, or the stored and actual
+                states were already out of sync. No event, back to idle. */
+            if (button->sum == 0) {
+                button->state = IDLE;
+            }
+
+            /* All collected samples indicate a valid change of state. */
+            else if (button->sum == button->counter) {
+                button->value = (BUTTON_VAL) raw_signal;
+                button->state = CHANGED;
+            }
+
+            /* If there was no change in state, we debounce again. */
+            button->counter = 0;
+            button->sum = 0;
+        }
+    }
+}
+
+/* Runs the handlers for events the SysTick debounce has confirmed. Called
+    from the main loop, so handlers may do slow work (SD, display). */
 void buttons_listen() {
     BUTTON *button;
-    volatile uint8_t raw_signal;
-    
-    /* Check the state of all buttons to handle any "events". */ 
+
     for (int i = 0; i < ARR_SIZE; i++) {
-        button = &button_arr[i];        
-
-        /* Button is in a bouncing state, go through the debouncing algo. */
-        if (button->state == BOUNCING && timer_expired(&button->timer)) {
-            raw_signal = gpio_read(button->pin);
-            //printf("raw signal: %d\r\n", raw_signal);
-            button->counter++;
-
-            /* The new value is different from the old value, so that is one
-                step towards a valid change in state. */
-            if (raw_signal != button->value) {
-                button->sum++;
-            }
-
-            /* Once we've collected enough samples, check the sum. */
-            if (button->counter >= button->threshold) { 
-                /* We were initially in a bouncing state, but all the samples
-                    read were the same values as the old state. This could
-                    mean 2 things. 
-                   
-                   1) We pressed the button so fast that the algorithm didn't 
-                    have time to collect samples when the button was held down 
-                    or up. We've essentially overshot our sampling period.
-                   
-                   2) The state of the button stored on the software-side
-                    and the actual state of the button were already 
-                    inconsistent. This meant that own a valid press or lift,
-                    our raw signal would be the same as the button's stored
-                    value.
-
-                    In either case, we won't register any event, and return
-                    to idle state. */ 
-                if (button->sum == 0) {
-                    button->state = IDLE;
-                }
-
-                /* All collected samples indicate a valid change of state. */ 
-                else if (button->sum == button->counter){
-                    button->value = raw_signal;
-                    button->state = CHANGED;
-                }
-                
-                /* If there was no change in state, we debounce again. */
-                button->counter = 0;
-                button->sum = 0; 
-            }
+        button = &button_arr[i];
+        if (button->state != CHANGED) {
+            continue;
         }
-
-        /* Handle any events. */
-        else if (button->state == CHANGED) {
-            if (button->value == LOW) {
-                //printf("Button press: %d\r\n", button->value);
-                button->press(NULL);
-            }
-            else {
-                //printf("Button release: %d\r\n", button->value);
-                button->release(NULL);
-            }
-            button->state = IDLE;
+        if (button->value == LOW) {
+            button->press(NULL);
+        } else {
+            button->release(NULL);
         }
+        button->state = IDLE;
     }
 }
 
@@ -157,15 +162,6 @@ static void button_exti_config(uint16_t pin) {
             break;
     }
     enable_irq(n);
-}
-
-/* Sets up a timer for each button, used in the debounce algorithm. */
-static void buttons_timer_init() {
-    BUTTON *button;
-    for (int i = 0; i < ARR_SIZE; i++) { 
-        button = &button_arr[i];
-        init_timer_t(&button->timer, DEF_TIMER_MS);
-    }
 }
 
 /* Interrupt Service Routines: fired on button interrupts. */
