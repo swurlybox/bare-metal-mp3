@@ -10,8 +10,8 @@
 >   (`states/mp3_check.c`).
 > - Set the I2S clock to exactly 48kHz.
 > - Playlists (`.m3u` in `/playlists`), the playlist menu, the browser's info
->   sub-menu, the new playback controls, and SD card write support
->   (in progress).
+>   sub-menu, the new playback controls, and SD card write support.
+> - Seeking (-10 s / +10 s) and the elapsed/total time display.
 >
 > Commits made with Claude carry a `Co-Authored-By: Claude` trailer; compare
 > against `main` with `git log main..claude` / `git diff main..claude`.

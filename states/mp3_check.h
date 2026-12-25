@@ -35,7 +35,21 @@ typedef struct {
     uint32_t file_size;     /* bytes */
     uint32_t frames;        /* from a Xing/Info header, 0 if none */
     uint32_t duration_s;    /* exact with Xing/Info, else size/bitrate */
+    uint8_t vbr;            /* "Xing" header (encoders write "Info" for CBR) */
+    uint8_t has_toc;        /* toc[] valid */
+    uint32_t xing_bytes;    /* stream size from the Xing header, 0 if none */
+    uint8_t toc[100];       /* Xing seek table: toc[p] * stream / 256 is the
+                                offset of p% of the duration */
 } mp3_info_t;
+
+/* Total length in milliseconds (exact with a Xing/Info frame count). */
+uint32_t mp3_duration_ms(const mp3_info_t *info);
+
+/* File offset to start decoding at to play from `ms` milliseconds.
+    VBR with a Xing TOC: interpolated from the table (within ~1% of the
+    length). Otherwise (CBR: exact to a frame; VBR
+    without one): from the (average) bitrate. Past the end: file_size. */
+uint32_t mp3_seek_offset(const mp3_info_t *info, uint32_t ms);
 
 /* Like mp3_check_file(), also filling *info (may be NULL). */
 mp3_check_t mp3_probe(const char *path, unsigned char *scratch,

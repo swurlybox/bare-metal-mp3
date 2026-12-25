@@ -25,7 +25,11 @@
 
 /* One MPEG-1 Layer III frame = 1152 samples = 24ms at 48kHz. "Prev" restarts
     the current track instead of going back once we're past 3 seconds. */
-#define PREV_RESTART_FRAMES (3000U * 48U / 1152U)
+#define SAMPLES_PER_FRAME   (1152U)
+#define PREV_RESTART_FRAMES (3000U * 48U / SAMPLES_PER_FRAME)
+
+#define SEEK_STEP_MS        (10000U)    /* the -10 / +10 buttons */
+#define SECTOR_MASK         (~511U)     /* file reads stay sector-aligned */
 
 /* Screen rows (8px pages). Only ROW_INFO, ROW_STATUS and ROW_BAR are redrawn
     while audio plays, one page at a time (~4ms each), never the full screen
@@ -53,7 +57,11 @@ static struct {
     uint8_t cursor;                 /* highlighted control bar button */
     uint8_t file_open;
     uint8_t info_drawn;             /* ROW_INFO filled from first frame */
-    uint32_t frames;                /* frames decoded in current track */
+    uint32_t frames;                /* frames decoded in current track,
+                                        i.e. the playback position */
+    uint32_t shown_s;               /* elapsed second on screen */
+    uint32_t total_ms;              /* track length, 0 if unknown */
+    mp3_info_t mp3;                 /* probe of the current track */
     char path[PLAYLIST_PATH_MAX];   /* current track */
 } pb;
 
@@ -120,10 +128,36 @@ static uint8_t len8(const char *s, uint32_t max) {
     return (uint8_t) (n > max ? max : n);
 }
 
+/* Playback position from the decoded frame count. */
+static uint32_t elapsed_ms(void) {
+    uint32_t rate = pb.mp3.sample_rate ? pb.mp3.sample_rate : 48000U;
+    return (uint32_t) ((uint64_t) pb.frames * SAMPLES_PER_FRAME * 1000U /
+        rate);
+}
+
+static void fmt_time(char *out, size_t len, uint32_t s) {
+    snprintf(out, len, "%lu:%02lu", (unsigned long) (s / 60U),
+        (unsigned long) (s % 60U));
+}
+
+/* "PLAYING          1:23/4:56" */
 static void draw_status(void) {
+    char t[24], el[10], tot[10];
     graphics_clear_row(ROW_STATUS);
     const char *s = (play_state == PLAYING) ? "PLAYING" : "PAUSED";
     graphics_draw_line_chars((char *) s, ROW_STATUS, 0, len8(s, 21));
+
+    pb.shown_s = elapsed_ms() / 1000U;
+    fmt_time(el, sizeof(el), pb.shown_s);
+    if (pb.total_ms) {
+        fmt_time(tot, sizeof(tot), pb.total_ms / 1000U);
+        snprintf(t, sizeof(t), "%s/%s", el, tot);
+    } else {
+        snprintf(t, sizeof(t), "%s", el);
+    }
+    uint8_t n = len8(t, 13);
+    graphics_draw_line_chars(t, ROW_STATUS,
+        (uint8_t) (128U - n * GRAPHICS_CHAR_W), n);
 }
 
 static void draw_info(void) {
@@ -232,8 +266,9 @@ static void close_track(void) {
 /* Validate and open path as the current track. On failure the previously
     open track stays open (but input_buf was used as scratch: rewind it). */
 static int open_track(const char *path) {
-    mp3_check_t r = mp3_check_file(path, audio_player.input_buf,
-        INPUT_BUF_SIZE);
+    static mp3_info_t probe;    /* static: keep it off the callback stack */
+    mp3_check_t r = mp3_probe(path, audio_player.input_buf, INPUT_BUF_SIZE,
+        &probe);
     if (r != MP3_OK) {
         printf("skip %s: %s\r\n", path, mp3_check_str(r));
         return -1;
@@ -244,9 +279,18 @@ static int open_track(const char *path) {
         return -1;
     }
     pb.file_open = 1;
+    pb.mp3 = probe;
+    pb.total_ms = mp3_duration_ms(&pb.mp3);
     if (path != pb.path) {
         strncpy(pb.path, path, sizeof(pb.path) - 1U);
         pb.path[sizeof(pb.path) - 1U] = '\0';
+    }
+    /* Start reading at the first frame's sector: no need to stream through
+        an ID3 tag (album art can be hundreds of KB). */
+    if (f_lseek(&audio_player.mp3_file, pb.mp3.audio_start & SECTOR_MASK)
+        != FR_OK) {
+        close_track();
+        return -1;
     }
     input_reset();
     pb.frames = 0;
@@ -254,18 +298,31 @@ static int open_track(const char *path) {
     return 0;
 }
 
-/* Back to the start of the current track. I2S must be stopped. */
-static int rewind_track(void) {
+/* Continue decoding from `ms` into the current track. I2S must be stopped.
+    Returns 1 if ms is at or past the end (nothing changed), -1 on error. */
+static int seek_track(uint32_t ms) {
     if (!pb.file_open && open_track(pb.path) != 0) {
         return -1;
     }
-    if (f_lseek(&audio_player.mp3_file, 0) != FR_OK) {
+    uint32_t off = mp3_seek_offset(&pb.mp3, ms);
+    if (off >= pb.mp3.file_size) {
+        return 1;
+    }
+    /* Round down to a sector so input_refill() keeps whole-sector reads;
+        the decoder skips the <512 bytes before the next frame header. */
+    if (f_lseek(&audio_player.mp3_file, off & SECTOR_MASK) != FR_OK) {
         return -1;
     }
-    input_reset();
-    pb.frames = 0;
+    input_reset();      /* fresh decoder state: no stale bit reservoir */
+    pb.frames = (uint32_t) ((uint64_t) ms * pb.mp3.sample_rate /
+        (SAMPLES_PER_FRAME * 1000U));
     silence_pcm();
     return 0;
+}
+
+/* Back to the start of the current track. I2S must be stopped. */
+static int rewind_track(void) {
+    return (seek_track(0) == 0) ? 0 : -1;
 }
 
 /* Starting at playlist index `start`, step by dir until a playable track
@@ -389,6 +446,34 @@ static void act_next(void) {
     playlist_next(playing);         /* manual next ignores loop one */
 }
 
+/* -10 s (to the start at most) / +10 s (past the end counts as the track
+    finishing, like Next on a single file). Keeps playing or paused. */
+static void act_seek(int dir) {
+    uint8_t playing = (play_state == PLAYING);
+    uint32_t now = elapsed_ms();
+    uint32_t target;
+
+    if (dir < 0) {
+        target = (now > SEEK_STEP_MS) ? now - SEEK_STEP_MS : 0U;
+    } else {
+        target = now + SEEK_STEP_MS;
+    }
+    i2s3_stop();
+    int r = seek_track(target);
+    if (r == 1) {
+        track_finished();
+        return;
+    }
+    if (r != 0) {
+        printf("seek failed\r\n");
+        no_playable_tracks();
+        return;
+    }
+    draw_status();
+    display_update_page(ROW_STATUS);
+    set_playing(playing);
+}
+
 static void act_play_pause(void) {
     set_playing(play_state != PLAYING);
     draw_status();
@@ -432,8 +517,8 @@ static void on_select(void *args) {
     case BTN_PLAY:   act_play_pause(); break;
     case BTN_NEXT:   act_next(); break;
     case BTN_LOOP:   act_loop(); break;
-    case BTN_BACK10: /* seeking arrives in step 4 */ break;
-    case BTN_FWD10:  /* seeking arrives in step 4 */ break;
+    case BTN_BACK10: act_seek(-1); break;
+    case BTN_FWD10:  act_seek(+1); break;
     default: break;
     }
 }
@@ -542,6 +627,11 @@ void audio_playback_main(void *args) {
                 pb.info_drawn = 1;
                 draw_info();
                 display_update_page(ROW_INFO);
+            } else if (elapsed_ms() / 1000U != pb.shown_s) {
+                /* once a second, one page (~4ms): both PCM blocks are
+                    queued right now, so there's ~24-48ms of slack */
+                draw_status();
+                display_update_page(ROW_STATUS);
             }
         }
         return;

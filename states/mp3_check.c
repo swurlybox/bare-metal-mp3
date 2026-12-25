@@ -156,10 +156,11 @@ static uint32_t be32(const unsigned char *p) {
 
 /* A VBR-aware encoder puts a "Xing" (VBR) or "Info" (CBR) tag inside the
     first frame, after the side info. Its optional frame count gives an exact
-    duration. Returns the frame count, or 0 if there is no such tag.
-    *vbr is set for "Xing" (encoders write "Info" for constant bitrate). */
-static uint32_t xing_frames(const unsigned char *h, uint32_t avail,
-    int *vbr) {
+    duration, the optional byte count and 100-entry table of contents allow
+    seeking in VBR files. Fills info->vbr/xing_bytes/toc/has_toc and returns
+    the frame count, or 0 if there is no such tag. */
+static uint32_t xing_parse(const unsigned char *h, uint32_t avail,
+    mp3_info_t *info) {
     uint32_t side;
     int mono = (HDR_CHMODE(h) == CHMODE_MONO);
     if (HDR_VERSION(h) == VERSION_MPEG1) {
@@ -172,11 +173,29 @@ static uint32_t xing_frames(const unsigned char *h, uint32_t avail,
         return 0;
     }
     const unsigned char *x = h + off;
-    *vbr = (memcmp(x, "Xing", 4) == 0);
-    if (!*vbr && memcmp(x, "Info", 4) != 0) {
+    info->vbr = (memcmp(x, "Xing", 4) == 0);
+    if (!info->vbr && memcmp(x, "Info", 4) != 0) {
         return 0;
     }
-    return (be32(x + 4) & 0x1U) ? be32(x + 8) : 0U;     /* frames flag */
+    /* flags, then each present field in order: frames, bytes, toc */
+    uint32_t flags = be32(x + 4);
+    uint32_t pos = off + 8U, frames = 0;
+    if (flags & 0x1U) {
+        frames = be32(h + pos);
+        pos += 4U;
+    }
+    if (flags & 0x2U) {
+        if (pos + 4U > avail) {
+            return frames;
+        }
+        info->xing_bytes = be32(h + pos);
+        pos += 4U;
+    }
+    if ((flags & 0x4U) && pos + 100U <= avail) {
+        memcpy(info->toc, h + pos, 100);
+        info->has_toc = 1;
+    }
+    return frames;
 }
 
 mp3_check_t mp3_check_file(const char *path, unsigned char *scratch,
@@ -233,8 +252,10 @@ mp3_check_t mp3_probe(const char *path, unsigned char *scratch,
             info->bitrate_kbps = hdr_kbps(h);
             info->audio_start = tag_len + off;
             info->file_size = file_size;
-            int vbr = 0;
-            info->frames = xing_frames(h, count - off, &vbr);
+            info->vbr = 0;
+            info->has_toc = 0;
+            info->xing_bytes = 0;
+            info->frames = xing_parse(h, count - off, info);
             uint32_t audio = (file_size > info->audio_start) ?
                 file_size - info->audio_start : 0U;
             if (info->frames) {
@@ -243,7 +264,7 @@ mp3_check_t mp3_probe(const char *path, unsigned char *scratch,
                 uint64_t samples = (uint64_t) info->frames *
                     (info->mpeg1 ? 1152U : 576U);
                 info->duration_s = (uint32_t) (samples / info->sample_rate);
-                if (vbr) {
+                if (info->vbr) {
                     info->bitrate_kbps = (uint32_t) ((uint64_t) audio *
                         info->sample_rate / (samples * 125U));
                 }
@@ -266,6 +287,51 @@ mp3_check_t mp3_probe(const char *path, unsigned char *scratch,
 done:
     f_close(&file);
     return res;
+}
+
+uint32_t mp3_duration_ms(const mp3_info_t *info) {
+    if (info->frames && info->sample_rate) {
+        uint64_t samples = (uint64_t) info->frames *
+            (info->mpeg1 ? 1152U : 576U);
+        return (uint32_t) (samples * 1000U / info->sample_rate);
+    }
+    return info->duration_s * 1000U;
+}
+
+uint32_t mp3_seek_offset(const mp3_info_t *info, uint32_t ms) {
+    uint32_t stream = (info->file_size > info->audio_start) ?
+        info->file_size - info->audio_start : 0U;
+    uint64_t rel;
+
+    if (ms == 0) {
+        return info->audio_start;
+    }
+    uint32_t total = mp3_duration_ms(info);
+    if (total && ms >= total) {
+        return info->file_size;
+    }
+    if (info->vbr && info->has_toc && total) {   /* CBR: bitrate is exact */
+        if (info->xing_bytes && info->xing_bytes <= stream) {
+            stream = info->xing_bytes;
+        }
+        /* position in 1/256ths of a percent, interpolate between entries */
+        uint64_t scaled = (uint64_t) ms * 100U * 256U / total;
+        uint32_t i = (uint32_t) (scaled / 256U);
+        uint32_t frac = (uint32_t) (scaled % 256U);
+        uint32_t a = info->toc[i];
+        uint32_t b = (i < 99U) ? info->toc[i + 1U] : 256U;
+        if (b < a) {
+            b = a;      /* broken table: don't go backwards */
+        }
+        uint32_t pos = a * 256U + (b - a) * frac;   /* of 65536 */
+        rel = (uint64_t) stream * pos / 65536U;
+    } else {
+        rel = (uint64_t) ms * info->bitrate_kbps / 8U;    /* kbit/s -> B/ms */
+    }
+    if (rel >= stream) {
+        return info->file_size;
+    }
+    return info->audio_start + (uint32_t) rel;
 }
 
 const char *mp3_check_str(mp3_check_t res) {
