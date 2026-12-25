@@ -1,0 +1,65 @@
+/* Playlist storage: .m3u files in /playlists.
+
+    Format (UTF-8): one path per line, "/"-separated, from the card root.
+    Blank lines and lines starting with '#' are ignored; CRLF line endings and
+    a leading UTF-8 BOM are handled.
+
+    Paths are never all loaded into RAM. Opening a playlist builds an index of
+    the byte offset where each entry's line starts; a path is read from the
+    card only when it is needed (e.g. when its track starts).
+
+    No UI or audio code here, so this module can be tested off-target. */
+#ifndef PLAYLIST_H
+#define PLAYLIST_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define PLAYLIST_DIR            "/playlists"
+#define PLAYLIST_EXT            ".m3u"
+#define PLAYLIST_MAX_ENTRIES    (512U)  /* index is 4 bytes per entry */
+#define PLAYLIST_PATH_MAX       (256U)  /* incl. terminator; = MAX_FN_SIZE */
+#define PLAYLIST_NAME_MAX       (64U)   /* playlist file name incl. .m3u */
+
+typedef enum {
+    PL_OK = 0,
+    PL_ERR_IO,          /* a FatFs call failed */
+    PL_ERR_NOT_FOUND,   /* no such playlist / index out of range */
+    PL_ERR_NAME,        /* name too long */
+} pl_err_t;
+
+typedef struct {
+    char file[PLAYLIST_NAME_MAX];   /* e.g. "Playlist 1.m3u" */
+    uint32_t count;                 /* number of indexed entries */
+    uint32_t skipped;               /* entries dropped: too long or over max */
+    uint32_t off[PLAYLIST_MAX_ENTRIES]; /* byte offset of each entry's line */
+} playlist_t;
+
+/* The one currently opened playlist. */
+extern playlist_t playlist;
+
+/* --- the playlist directory --- */
+
+/* Number of playlists (*.m3u files) in PLAYLIST_DIR. 0 if it is missing. */
+uint32_t pl_dir_count(void);
+
+/* File name of the i-th playlist in directory order. */
+pl_err_t pl_dir_name(uint32_t i, char *out, size_t len);
+
+/* --- the opened playlist --- */
+
+/* Open PLAYLIST_DIR/file and build its entry index into `playlist`. */
+pl_err_t playlist_open(const char *file);
+
+/* Read entry i's path into out (absolute, "/"-separated, NUL-terminated). */
+pl_err_t playlist_path(uint32_t i, char *out, size_t len);
+
+/* --- helpers --- */
+
+/* Pointer to the last path component (the file name) inside path. */
+const char *pl_basename(const char *path);
+
+/* Copy a playlist file name without its .m3u extension, for display. */
+void pl_display_name(const char *file, char *out, size_t len);
+
+#endif

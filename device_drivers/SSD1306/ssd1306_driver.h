@@ -15,4 +15,7 @@ void display_init();
 /* sends the contents of the display buffer to ssd1306's gddram. */
 void display_update();
 
+/* sends only one 8px-tall page (0-7) of the display buffer. */
+void display_update_page(uint8_t page);
+
 #endif

@@ -26,5 +26,6 @@ extern BUTTON button_arr[]; /* look in buttons.c to see exact contents */
 
 void user_input_init();     /* configure gpio pins for external interrupts */
 void buttons_listen();      /* handle events from buttons. */
+void buttons_clear_handlers(void); /* reset all handlers to no-ops */
 
 #endif

@@ -10,7 +10,7 @@ extern uint8_t display_buf[DISPLAY_BYTE_SIZE];
 static uint32_t dbi = 1; /* first byte is reserved */
 
 #define CHAR_BYTE_LEN   (5)
-#define SUPPORTED_CHARS (48)
+#define SUPPORTED_CHARS (57)
 
 /* display characteristics */
 #define MAX_ROWS        (7U)
@@ -31,6 +31,12 @@ static uint32_t dbi = 1; /* first byte is reserved */
 #define RIGHT_ARR_LOC   (46)
 
 #define UNSUPPORTED     (47)
+/* added after UNSUPPORTED so existing indices stay put */
+#define LEFT_ARR_LOC    (48)
+#define PIPE_LOC        (49)
+#define MINUS_LOC       (50)
+#define PLUS_LOC        (51)
+#define ICON_BASE_LOC   (52)    /* GLYPH_PLAY..GLYPH_LOOP, see header */
 
 typedef struct {
     uint8_t byte[CHAR_BYTE_LEN];
@@ -172,6 +178,31 @@ void graphics_draw_chars(char *str) {
     dbi = 1;
 }
 
+/* XOR a horizontal span of one row, used to highlight a selection. */
+void graphics_invert(uint8_t row, uint8_t start, uint8_t len) {
+    if (row > MAX_ROWS || start >= PIXELS_PER_ROW) {
+        return;
+    }
+    if (len > PIXELS_PER_ROW - start) {
+        len = (uint8_t) (PIXELS_PER_ROW - start);
+    }
+    uint32_t base = (row * PIXELS_PER_ROW) + start + 1U;
+    for (uint32_t i = 0; i < len; i++) {
+        display_buf[base + i] ^= 0xFFU;
+    }
+}
+
+/* Zero one row (page) of the display buffer. */
+void graphics_clear_row(uint8_t row) {
+    if (row > MAX_ROWS) {
+        return;
+    }
+    uint32_t base = (row * PIXELS_PER_ROW) + 1U;
+    for (uint32_t i = 0; i < PIXELS_PER_ROW; i++) {
+        display_buf[base + i] = 0;
+    }
+}
+
 /* helper implementations */
 static int find_index(char c) {
     int char_index = UNSUPPORTED;
@@ -216,6 +247,22 @@ static int find_index(char c) {
     }
     else if ((c == '>')) {
         char_index = RIGHT_ARR_LOC;
+    }
+    else if ((c == '<')) {
+        char_index = LEFT_ARR_LOC;
+    }
+    else if ((c == '|')) {
+        char_index = PIPE_LOC;
+    }
+    else if ((c == '-')) {
+        char_index = MINUS_LOC;
+    }
+    else if ((c == '+')) {
+        char_index = PLUS_LOC;
+    }
+    else if (c >= GLYPH_FIRST && c <= GLYPH_LAST) {
+        /* icon glyphs live on control codes \x01..\x05 */
+        char_index = ICON_BASE_LOC + (c - GLYPH_FIRST);
     }
     return char_index;
 }

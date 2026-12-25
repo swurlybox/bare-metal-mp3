@@ -119,6 +119,16 @@ static void df_hdlr(void *ctx) {
     (void) ctx;
 }
 
+/* Point every press/release handler back at the no-op default. States call
+    this on entry before hooking their own, so handlers from the previous
+    state (e.g. LEFT/RIGHT) can't leak into the new one. */
+void buttons_clear_handlers(void) {
+    for (int i = 0; i < ARR_SIZE; i++) {
+        button_arr[i].press = df_hdlr;
+        button_arr[i].release = df_hdlr;
+    }
+}
+
 /* Configure button's gpio pins for external interrupts. */
 static void button_exti_config(uint16_t pin) {
     gpio_set_mode(pin, GPIO_MODE_INPUT);

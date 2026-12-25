@@ -3,6 +3,7 @@
 
 #include "device_drivers/minimp3_module/minimp3.h"
 #include "device_drivers/fatfs_module/ff.h"
+#include <stdint.h>
 
 #define FREE    (0)
 #define DATA_R  (1)
@@ -37,5 +38,14 @@ extern audio_player_t audio_player;
 
 /* defines the audio-playback state. */
 void audio_playback_main(void *);
+
+/* Enter playback for a single file (path absolute or relative to the cwd).
+    Cancel returns to the file browser. */
+void audio_playback_start_single(const char *path);
+
+/* Enter playback of the opened playlist (see playlist.h), starting at
+    track i (skipping forward past missing/unplayable tracks).
+    Cancel returns to the playlist's track list. */
+void audio_playback_start_playlist(uint32_t i);
 
 #endif

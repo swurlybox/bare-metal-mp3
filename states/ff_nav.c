@@ -7,6 +7,7 @@
 
 #include "audio_playback.h"     /* for state transition to audio_playback */
 #include "mp3_check.h"
+#include "pl_menu.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +40,7 @@ static void ff_nav_up();
 static void ff_nav_down();
 static void ff_nav_select(); /* if we select a file, pull up metadata submenu*/
 static void ff_nav_cancel();
+static void ff_nav_left();   /* open the playlist menu */
 
 /* Validates the file's frame headers, not just its extension, and checks
     it matches what playback supports (see states/mp3_check.h).
@@ -54,6 +56,8 @@ void ff_nav_main(void *args) {
         list_directory(ff_nav.cwd);
 
         /* hook up button functionality to ff navigation functions.*/
+        buttons_clear_handlers();
+        button_arr[LEFT].release = ff_nav_left;
         button_arr[UP].release = ff_nav_up;
         button_arr[DOWN].release = ff_nav_down;
         button_arr[SELECT].release = ff_nav_select;
@@ -165,6 +169,10 @@ uint32_t list_directory(const char *path) {
 }
 
 /* Filesystem navigation functions.*/
+static void ff_nav_left() {
+    pl_menu_open();
+}
+
 static void ff_nav_cancel() {
     /* Go to parent directory. */
     f_chdir("..");
@@ -207,8 +215,7 @@ static void ff_nav_select() {
         /* TODO: open up a sub-menu to confirm if user wants to play
             the mp3 file. */
         if (check_is_mp3_file(ctx.selected_file) == 0) {
-            ctx.execute = audio_playback_main;
-            ctx.status |= BIT(0);
+            audio_playback_start_single(ctx.selected_file);
         }
     }
 
