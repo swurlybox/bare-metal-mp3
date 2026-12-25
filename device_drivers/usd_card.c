@@ -299,120 +299,169 @@ uint8_t sd_card_get_status(void) {
     involve interrupting audio playback, which is okay. For volume control, 
     audio playback shouldn't be noticably interrupted, and it involves
     setting a volume control register via i2c with the DAC. */
-uint8_t sd_card_multi_read(uint32_t LBA, uint8_t *srcbuf, uint32_t sec_cnt) {
-    cmd_t CMD = {0};    // Commands
-    r1_t RES1 = {0};    // R1 responses, data_start and data_error tokens
-    r2_t RES2 = {0};    // For 16-bit CRC
+/* ---------------------------------------------------------------------- */
+/* Bounded waits for the data-transfer path. Every wait gives up after a  */
+/* timeout instead of spinning forever on a stuck or removed card.        */
+/* ---------------------------------------------------------------------- */
 
-    SPI2->CR1 |= BIT(6);
+#define TIMEOUT_READY_MS    (500U)  /* busy after a write: spec max 250ms */
+#define TIMEOUT_TOKEN_MS    (200U)  /* read data token: spec max 100ms */
+#define NCR_MAX_BYTES       (10U)   /* command response within 8 bytes */
+#define DATA_TOKEN          ((uint8_t) 0xFE)
 
-    /* SEND CMD18: MULTI_BLOCK_READ */
-    set_cmd(&CMD, 18, LBA, NOCRC);
-    send_cmd(&CMD);
+static inline void spi_on(void)  { SPI2->CR1 |= BIT(6); }   /* CS low */
+static inline void spi_off(void) { SPI2->CR1 &= ~BIT(6); }  /* CS high */
 
-    receive_r1(&RES1);
-    
-    /* NOTE:  try to optimize? */
-    /* 
-    if (RES1.arr[0] != 0x00) {
-        printf("R1 response of CMD18 not good: %x\r\n", RES1.arr[0]);
-        return FAIL;
-    }
-    */
-    
-    /* SET CMD12: STOP_TRANSMISSION */
-    set_cmd(&CMD, 12, NOARGS, NOCRC);
-
-    //printf("begin receiving blocks\r\n");
-
-    /* RECEIVE SEC_CNT DATA BLOCKS */
-    //int i = 0;
-    while (sec_cnt-- > 0) {
-        /* Expect data start token */
-        receive_r1(&RES1);
-    
-        /*    
-        if (RES1.arr[0] != 0xFE) {
-            printf("Didn't receive data start token. Aborting. \r\n");
-            send_cmd(&CMD);
-            receive_r1(&RES1);
-            return FAIL;
-        }
-        */
-        
-        /* Implement block transfer method: NOTE: could possibly use DMA? */
-        spi_block_transfer_read(srcbuf);
-        srcbuf+=SECTOR_SIZE;
-
-        /* Start copying data blocks over to srcbuf. */
-        /* 
-        while (i++ < SECTOR_SIZE) {    
-            *srcbuf++ = spi_transfer((uint8_t) 0xFF);
-        }
-        */
-        /* Receive 16-bit CRC (We won't do anything w/ it though) */
-        receive_r2(&RES2);
-        //i = 0;
-    }
-    //printf("done reading blocks\r\n");
-
-    /* CMD12: STOP_TRANSMISSION */
-    send_cmd(&CMD);
-    receive_byte(&RES1);    /* Discard garbage byte */
+/* Clock until the card stops signalling busy (returns 0xFF). */
+static uint8_t wait_ready(uint32_t timeout_ms) {
+    uint32_t t0 = get_s_ticks();
     do {
-        receive_byte(&RES1);
-    } while(RES1.arr[0] == 0x00);   // Till res and busy signal clear.
- 
-    SPI2->CR1 &= ~BIT(6);
-
-    return SUCCESS;
+        if (spi_transfer((uint8_t) 0xFF) == 0xFF) {
+            return SUCCESS;
+        }
+    } while (get_s_ticks() - t0 < timeout_ms);
+    return FAIL;
 }
 
-uint8_t sd_card_multi_write(uint32_t LBA, const uint8_t *databuf,
-                             uint32_t sec_cnt) {
+/* Send a command and return its R1 byte (0xFF if no response). */
+static uint8_t command_r1(uint8_t cmdno, uint32_t arg) {
     cmd_t CMD = {0};
-    r1_t RES1 = {0};
-
-    /* CMD25: MULTI_BLOCK_WRITE */
-    set_cmd(&CMD, 25, LBA, NOCRC);
+    uint8_t r1 = 0xFF;
+    set_cmd(&CMD, cmdno, arg, NOCRC);
     send_cmd(&CMD);
+    for (uint32_t i = 0; i < NCR_MAX_BYTES; i++) {
+        r1 = spi_transfer((uint8_t) 0xFF);
+        if (!(r1 & 0x80U)) {
+            break;  /* valid R1 has bit 7 clear */
+        }
+    }
+    return r1;
+}
 
-    receive_r1(&RES1);
-    if(RES1.arr[0] != 0x00) {
-        printf("R1 response of CMD25 was bad: %x\r\n", RES1.arr[0]);
+/* Wait for the first non-0xFF byte (a data token) and return it. */
+static uint8_t wait_token(uint32_t timeout_ms) {
+    uint32_t t0 = get_s_ticks();
+    uint8_t b;
+    do {
+        b = spi_transfer((uint8_t) 0xFF);
+        if (b != 0xFF) {
+            return b;
+        }
+    } while (get_s_ticks() - t0 < timeout_ms);
+    return 0xFF;
+}
+
+uint8_t sd_card_multi_read(uint32_t LBA, uint8_t *srcbuf, uint32_t sec_cnt) {
+    uint8_t res = SUCCESS;
+
+    spi_on();
+    if (wait_ready(TIMEOUT_READY_MS) != SUCCESS) {
+        printf("SD read: card busy\r\n");
+        spi_off();
         return FAIL;
     }
 
-    /* SEND SEC_CNT DATA BLOCKS */
-    int i = 0;
+    /* CMD18: READ_MULTIPLE_BLOCK */
+    uint8_t r1 = command_r1(18, LBA);
+    if (r1 != 0x00) {
+        printf("SD read: CMD18 R1 %x\r\n", r1);
+        spi_off();
+        return FAIL;
+    }
+
     while (sec_cnt-- > 0) {
-        /* DATA_START_TOKEN */
-        send_byte(DATA_START_TOKEN);                
-        
-        /* SEND 1 DATA BLOCK */
-        while (i++ < SECTOR_SIZE) {
+        /* Expect the data start token before each block. */
+        uint8_t tok = wait_token(TIMEOUT_TOKEN_MS);
+        if (tok != DATA_TOKEN) {
+            printf("SD read: bad data token %x\r\n", tok);
+            res = FAIL;
+            break;
+        }
+        spi_block_transfer_read(srcbuf);
+        srcbuf += SECTOR_SIZE;
+        spi_transfer((uint8_t) 0xFF);   /* 16-bit CRC, ignored */
+        spi_transfer((uint8_t) 0xFF);
+    }
+
+    /* CMD12: STOP_TRANSMISSION, also after an error. The card answers with
+        a stuff byte (possibly leftover data, so it can look like a valid
+        R1) before the real R1: skip it, poll the R1, then wait for busy. */
+    cmd_t stop = {0};
+    set_cmd(&stop, 12, NOARGS, NOCRC);
+    send_cmd(&stop);
+    spi_transfer((uint8_t) 0xFF);   /* stuff byte */
+    for (uint32_t i = 0; i < NCR_MAX_BYTES; i++) {
+        if (!(spi_transfer((uint8_t) 0xFF) & 0x80U)) {
+            break;  /* R1 */
+        }
+    }
+    if (wait_ready(TIMEOUT_READY_MS) != SUCCESS) {
+        res = FAIL;
+    }
+
+    spi_off();
+    return res;
+}
+
+/* Multi-block write (CMD25). Fixed for step 2 of the playlist work; it had
+    never run before, since nothing wrote to the card:
+    - SPI was never enabled (every read disables it when done), so the first
+      write would spin forever waiting for RXNE with the card deselected.
+    - The 2 CRC bytes after each data block weren't sent (it only worked by
+      accident, because the response poll clocks out 0xFF bytes).
+    - No timeouts on the response/busy waits.
+    - It didn't wait for the card to be ready before the command. */
+uint8_t sd_card_multi_write(uint32_t LBA, const uint8_t *databuf,
+                             uint32_t sec_cnt) {
+    uint8_t res = SUCCESS;
+
+    spi_on();
+    if (wait_ready(TIMEOUT_READY_MS) != SUCCESS) {
+        printf("SD write: card busy\r\n");
+        spi_off();
+        return FAIL;
+    }
+
+    /* CMD25: WRITE_MULTIPLE_BLOCK */
+    uint8_t r1 = command_r1(25, LBA);
+    if (r1 != 0x00) {
+        printf("SD write: CMD25 R1 %x\r\n", r1);
+        spi_off();
+        return FAIL;
+    }
+    spi_transfer((uint8_t) 0xFF);   /* at least one byte gap before data */
+
+    while (sec_cnt-- > 0) {
+        send_byte(DATA_START_TOKEN);
+        for (uint32_t i = 0; i < SECTOR_SIZE; i++) {
             send_byte(*databuf++);
         }
+        spi_transfer((uint8_t) 0xFF);   /* 16-bit CRC (not checked in SPI */
+        spi_transfer((uint8_t) 0xFF);   /* mode, but must be sent)        */
 
-        /* DATA RESPONSE TOKEN */
-        receive_r1(&RES1);
-        if ((RES1.arr[0] & 31U) != DAT_RES_SUCCESS) {
-            printf("Data Reponse token indicated error: %x\r\n", RES1.arr[0]);
-            return FAIL;
+        /* Data response token: xxx0sss1, sss = 010 accepted. */
+        uint8_t resp = wait_token(TIMEOUT_TOKEN_MS);
+        if ((resp & 0x1FU) != DAT_RES_SUCCESS) {
+            printf("SD write: data response %x\r\n", resp);
+            res = FAIL;
+            break;
         }
-        /* WAIT FOR BUSY SIGNAL CLEAR */
-        do {
-            receive_byte(&RES1);
-        } while (RES1.arr[0] == 0x00);
-        i = 0;
+        /* Card is busy (holds MISO low) while it programs the block. */
+        if (wait_ready(TIMEOUT_READY_MS) != SUCCESS) {
+            printf("SD write: busy timeout\r\n");
+            res = FAIL;
+            break;
+        }
     }
-    
-    /* STOP_TRANS_TOKEN */
-    send_byte(STOP_TRANS_TOKEN);
-    receive_byte(&RES1);    // Discard garbage byte
-    do {
-        receive_byte(&RES1);
-    } while (RES1.arr[0] == 0x00);  // Wait till busy signal is cleared
 
-    return SUCCESS;
+    /* Stop Tran token ends a CMD25 transfer, also after an error. */
+    send_byte(STOP_TRANS_TOKEN);
+    spi_transfer((uint8_t) 0xFF);   /* stuff byte before busy */
+    if (wait_ready(TIMEOUT_READY_MS) != SUCCESS) {
+        printf("SD write: busy timeout after stop\r\n");
+        res = FAIL;
+    }
+
+    spi_off();
+    return res;
 }

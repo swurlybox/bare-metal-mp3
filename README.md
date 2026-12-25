@@ -8,6 +8,10 @@
 >   DMA double-buffer sync via the CT bit). See `DEBUG_LOG.md`.
 > - Replaced the extension-only mp3 check with frame-header validation
 >   (`states/mp3_check.c`).
+> - Set the I2S clock to exactly 48kHz.
+> - Playlists (`.m3u` in `/playlists`), the playlist menu, the browser's info
+>   sub-menu, the new playback controls, and SD card write support
+>   (in progress).
 >
 > Commits made with Claude carry a `Co-Authored-By: Claude` trailer; compare
 > against `main` with `git log main..claude` / `git diff main..claude`.

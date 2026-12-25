@@ -14,6 +14,7 @@
 #include "states/ff_nav.h"
 #include "states/audio_playback.h"
 #include "states/gbl_ctx.h"
+#include "states/playlist.h"
 
 #include "device_drivers/usd_card.h"
 #include "device_drivers/fatfs_module/ff.h"
@@ -64,6 +65,10 @@ void system_init(void) {
 
     /* Software-side structure initializations. */
     f_mount(&ctx.fs, "", LAZYMOUNT);
+    /* First write after boot: also a quick check that SD writes work. */
+    if (pl_dir_ensure() != PL_OK) {
+        printf("couldn't create %s (SD write failed?)\r\n", PLAYLIST_DIR);
+    }
     ctx.status = 1;     /* first entry to state flag. */
 
     ctx.execute = ff_nav_main;  // TODO: hook to ff_nav_main() later

@@ -133,8 +133,59 @@ static int has_mp3_extension(const char *name) {
     return 1;
 }
 
+/* Frame header fields -> numbers (header already validated). */
+static uint32_t hdr_kbps(const unsigned char *h) {
+    return (HDR_VERSION(h) == VERSION_MPEG1) ? bitrate_mpeg1[HDR_BITRATE(h)]
+                                             : bitrate_mpeg2[HDR_BITRATE(h)];
+}
+
+static uint32_t hdr_srate(const unsigned char *h) {
+    uint32_t sr = srate_mpeg1[HDR_SRATE(h)];
+    if (HDR_VERSION(h) == 2U) {
+        sr /= 2U;
+    } else if (HDR_VERSION(h) == 0U) {
+        sr /= 4U;
+    }
+    return sr;
+}
+
+static uint32_t be32(const unsigned char *p) {
+    return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) |
+           ((uint32_t) p[2] << 8) | (uint32_t) p[3];
+}
+
+/* A VBR-aware encoder puts a "Xing" (VBR) or "Info" (CBR) tag inside the
+    first frame, after the side info. Its optional frame count gives an exact
+    duration. Returns the frame count, or 0 if there is no such tag.
+    *vbr is set for "Xing" (encoders write "Info" for constant bitrate). */
+static uint32_t xing_frames(const unsigned char *h, uint32_t avail,
+    int *vbr) {
+    uint32_t side;
+    int mono = (HDR_CHMODE(h) == CHMODE_MONO);
+    if (HDR_VERSION(h) == VERSION_MPEG1) {
+        side = mono ? 17U : 32U;
+    } else {
+        side = mono ? 9U : 17U;
+    }
+    uint32_t off = 4U + side + ((h[1] & 0x01U) ? 0U : 2U);  /* +CRC */
+    if (off + 12U > avail) {
+        return 0;
+    }
+    const unsigned char *x = h + off;
+    *vbr = (memcmp(x, "Xing", 4) == 0);
+    if (!*vbr && memcmp(x, "Info", 4) != 0) {
+        return 0;
+    }
+    return (be32(x + 4) & 0x1U) ? be32(x + 8) : 0U;     /* frames flag */
+}
+
 mp3_check_t mp3_check_file(const char *path, unsigned char *scratch,
     unsigned int scratch_len) {
+    return mp3_probe(path, scratch, scratch_len, NULL);
+}
+
+mp3_check_t mp3_probe(const char *path, unsigned char *scratch,
+    unsigned int scratch_len, mp3_info_t *info) {
     /* static: FIL embeds a 512-byte sector buffer, too big for the stack of
         a button callback. Only used here, never concurrently. */
     static FIL file;
@@ -156,7 +207,9 @@ mp3_check_t mp3_check_file(const char *path, unsigned char *scratch,
         res = MP3_ERR_IO;
         goto done;
     }
-    if (f_lseek(&file, id3v2_size(scratch)) != FR_OK) {
+    uint32_t tag_len = id3v2_size(scratch);
+    uint32_t file_size = (uint32_t) f_size(&file);
+    if (f_lseek(&file, tag_len) != FR_OK) {
         res = MP3_ERR_IO;
         goto done;
     }
@@ -173,6 +226,31 @@ mp3_check_t mp3_check_file(const char *path, unsigned char *scratch,
 
         /* 3) it's an mp3; now check the pipeline can actually play it. */
         const unsigned char *h = scratch + off;
+        if (info) {
+            info->mpeg1 = (HDR_VERSION(h) == VERSION_MPEG1);
+            info->channels = (HDR_CHMODE(h) == CHMODE_MONO) ? 1U : 2U;
+            info->sample_rate = hdr_srate(h);
+            info->bitrate_kbps = hdr_kbps(h);
+            info->audio_start = tag_len + off;
+            info->file_size = file_size;
+            int vbr = 0;
+            info->frames = xing_frames(h, count - off, &vbr);
+            uint32_t audio = (file_size > info->audio_start) ?
+                file_size - info->audio_start : 0U;
+            if (info->frames) {
+                /* exact length; for VBR the first frame's bitrate means
+                    nothing, so report the average instead */
+                uint64_t samples = (uint64_t) info->frames *
+                    (info->mpeg1 ? 1152U : 576U);
+                info->duration_s = (uint32_t) (samples / info->sample_rate);
+                if (vbr) {
+                    info->bitrate_kbps = (uint32_t) ((uint64_t) audio *
+                        info->sample_rate / (samples * 125U));
+                }
+            } else {
+                info->duration_s = audio / (info->bitrate_kbps * 125U);
+            }
+        }
         if (HDR_VERSION(h) != VERSION_MPEG1) {
             res = MP3_ERR_NOT_MPEG1;
         } else if (srate_mpeg1[HDR_SRATE(h)] != REQUIRED_SRATE) {

@@ -5,6 +5,44 @@ Newest entries at the top.
 
 ---
 
+## 2026-12-25: SD card writes could never have worked
+
+**Status:** Fixed (branch `claude`, playlist step 2). Needs hardware confirmation.
+
+### Symptom
+
+None yet: nothing in the firmware wrote to the card until playlists needed
+to. Found by reading `sd_card_multi_write()` before relying on it.
+
+### Root causes
+
+- **SPI never enabled.** Every read ends with `SPI2->CR1 &= ~BIT(6)` (SPE
+  off, which also releases hardware CS). The write never set SPE again, so
+  the first `spi_transfer()` would spin forever waiting for RXNE with the
+  card deselected.
+- **CRC bytes missing.** In SPI mode each data block must be followed by
+  two CRC bytes even though they aren't checked. Only worked by accident:
+  the data-response poll clocks out `0xFF` bytes, which the card took as CRC.
+- **No timeouts** on any response/busy wait (reads included): a stuck or
+  removed card froze the whole device.
+- **No ready check** before sending CMD25.
+
+### Fix
+
+Read and write both: enable/disable SPI around the transaction, wait for the
+card to be ready first, bounded waits (500ms busy, 200ms data token, 10-byte
+command response), check the R1/data tokens, and always send the stop
+(CMD12 / Stop Tran token) even after an error so the card is left idle.
+CMD12's stuff byte is skipped explicitly before polling its R1.
+
+### Lessons learned
+
+- Code paths that have never run are unverified, however finished they look.
+  Exercise them deliberately (here: `f_mkdir("/playlists")` at boot is the
+  first write).
+
+---
+
 ## 2026-12-25: Buttons unresponsive during playback
 
 **Status:** Fix committed (branch `claude`). Needs hardware confirmation.

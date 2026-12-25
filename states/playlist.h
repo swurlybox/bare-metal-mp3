@@ -26,6 +26,7 @@ typedef enum {
     PL_ERR_IO,          /* a FatFs call failed */
     PL_ERR_NOT_FOUND,   /* no such playlist / index out of range */
     PL_ERR_NAME,        /* name too long */
+    PL_ERR_FULL,        /* playlist already has PLAYLIST_MAX_ENTRIES */
 } pl_err_t;
 
 typedef struct {
@@ -53,6 +54,29 @@ pl_err_t playlist_open(const char *file);
 
 /* Read entry i's path into out (absolute, "/"-separated, NUL-terminated). */
 pl_err_t playlist_path(uint32_t i, char *out, size_t len);
+
+/* Is path (case-insensitive, as FAT is) already in the opened playlist?
+    Returns 1 if found, 0 if not, -1 on a read error. */
+int playlist_contains(const char *path);
+
+/* --- writing ---
+    Every FatFs return code is checked; on failure the file is closed and an
+    error returned. Writes can stall the card for ~100s of ms: only call
+    these while audio is stopped. */
+
+/* Create PLAYLIST_DIR if it doesn't exist. */
+pl_err_t pl_dir_ensure(void);
+
+/* Append path as a new line to PLAYLIST_DIR/file, first adding a newline if
+    the file doesn't already end with one. Creates the file if missing. */
+pl_err_t playlist_append(const char *file, const char *path);
+
+/* Create an empty "Playlist N.m3u", N one higher than any existing
+    "Playlist <n>.m3u". Its file name is written to out. */
+pl_err_t playlist_create_next(char *out, size_t len);
+
+/* Delete PLAYLIST_DIR/file. */
+pl_err_t playlist_delete(const char *file);
 
 /* --- helpers --- */
 
