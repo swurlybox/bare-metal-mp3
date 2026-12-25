@@ -88,6 +88,18 @@ pl_err_t playlist_delete(const char *file);
 pl_err_t playlist_remove(uint32_t i);
 pl_err_t playlist_move(uint32_t i, int dir);
 
+/* Check every entry of the opened playlist on the card. Only "no such file
+    / folder" counts as missing; any other error (disk error, timeout) aborts
+    with PL_ERR_IO and marks nothing, so a bad connection can't cause
+    entries to be removed. Files that exist but aren't playable aren't
+    missing. Remembers the result for playlist_remove_missing(). */
+pl_err_t playlist_find_missing(uint32_t *n_missing);
+
+/* Remove every entry the last playlist_find_missing() marked, in one safe
+    rewrite (same guarantees as playlist_remove()). The playlist file stays,
+    even if it ends up empty. */
+pl_err_t playlist_remove_missing(void);
+
 /* Boot-time cleanup of interrupted rewrites in PLAYLIST_DIR:
     name.tmp without name.m3u -> rename it (the .tmp is complete: the old
     file is only deleted after the .tmp is closed); both present -> delete

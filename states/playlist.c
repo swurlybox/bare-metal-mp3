@@ -12,6 +12,9 @@ playlist_t playlist;
     stacks. Every function opens and closes it, so it is never left open. */
 static FIL pl_file;
 static FIL tmp_file;    /* rewrite target */
+
+/* Entries found missing by playlist_find_missing(), one bit each. */
+static uint8_t missing_map[(PLAYLIST_MAX_ENTRIES + 7U) / 8U];
 static unsigned char chunk[512];
 
 /* ---------------------------------------------------------------------- */
@@ -174,6 +177,7 @@ pl_err_t playlist_open(const char *file) {
     strcpy(playlist.file, file);
     playlist.count = 0;
     playlist.skipped = 0;
+    memset(missing_map, 0, sizeof(missing_map));   /* belongs to old index */
 
     line_t ln = { 0, 0, '\0', '\0' };
     uint32_t off = 0;       /* file offset of chunk[0] */
@@ -581,10 +585,15 @@ static FRESULT block_range(uint32_t idx, uint32_t body, uint32_t size,
     return fr;
 }
 
-/* Write the opened playlist to name.tmp with entry `skip` left out and
-    entries swap_a/swap_b exchanged (NO_INDEX for none), then replace the
-    original. */
-static pl_err_t rewrite(uint32_t skip, uint32_t swap_a, uint32_t swap_b) {
+static int map_get(const uint8_t *map, uint32_t i) {
+    return (map[i / 8U] >> (i % 8U)) & 1U;
+}
+
+/* Write the opened playlist to name.tmp with entry `skip` (and every entry
+    set in skip_map, if given) left out and entries swap_a/swap_b exchanged
+    (NO_INDEX for none), then replace the original. */
+static pl_err_t rewrite(uint32_t skip, uint32_t swap_a, uint32_t swap_b,
+    const uint8_t *skip_map) {
     char file[PLAYLIST_NAME_MAX], tmp[PLAYLIST_NAME_MAX];
     char src_path[PLAYLIST_PATH_MAX], tmp_path[PLAYLIST_PATH_MAX];
     FRESULT fr;
@@ -628,7 +637,7 @@ static pl_err_t rewrite(uint32_t skip, uint32_t swap_a, uint32_t swap_b) {
     /* Entries in their new order, each with its comment lines. */
     for (uint32_t k = 0; fr == FR_OK && k < playlist.count; k++) {
         uint32_t idx = (k == swap_a) ? swap_b : (k == swap_b) ? swap_a : k;
-        if (idx == skip) {
+        if (idx == skip || (skip_map && map_get(skip_map, idx))) {
             continue;
         }
         uint32_t a = 0, b = 0;
@@ -681,7 +690,7 @@ pl_err_t playlist_remove(uint32_t i) {
     if (i >= playlist.count) {
         return PL_ERR_NOT_FOUND;
     }
-    return rewrite(i, NO_INDEX, NO_INDEX);
+    return rewrite(i, NO_INDEX, NO_INDEX, NULL);
 }
 
 pl_err_t playlist_move(uint32_t i, int dir) {
@@ -690,7 +699,61 @@ pl_err_t playlist_move(uint32_t i, int dir) {
         return PL_ERR_NOT_FOUND;
     }
     uint32_t j = (dir < 0) ? i - 1U : i + 1U;
-    return rewrite(NO_INDEX, i, j);
+    return rewrite(NO_INDEX, i, j, NULL);
+}
+
+pl_err_t playlist_find_missing(uint32_t *n_missing) {
+    char entry[PLAYLIST_PATH_MAX];
+    FILINFO fno;
+    pl_err_t res = PL_OK;
+
+    *n_missing = 0;
+    memset(missing_map, 0, sizeof(missing_map));
+    if (playlist.count == 0) {
+        return PL_OK;
+    }
+    if (open_current() != PL_OK) {
+        return PL_ERR_IO;
+    }
+    for (uint32_t i = 0; i < playlist.count; i++) {
+        pl_err_t r = read_entry(i, entry, sizeof(entry));
+        if (r == PL_ERR_IO) {
+            res = PL_ERR_IO;
+            break;
+        }
+        if (r != PL_OK) {
+            continue;   /* unreadable line: leave it alone */
+        }
+        FRESULT fr = f_stat(entry, &fno);
+        if (fr == FR_NO_FILE || fr == FR_NO_PATH) {
+            missing_map[i / 8U] |= (uint8_t) (1U << (i % 8U));
+            (*n_missing)++;
+        } else if (fr != FR_OK) {
+            /* A disk error or timeout is not "missing": a loose wire must
+                never cost playlist entries. Give up, remove nothing. */
+            res = PL_ERR_IO;
+            break;
+        }
+    }
+    if (f_close(&pl_file) != FR_OK && res == PL_OK) {
+        res = PL_ERR_IO;
+    }
+    if (res != PL_OK) {
+        *n_missing = 0;
+        memset(missing_map, 0, sizeof(missing_map));
+    }
+    return res;
+}
+
+pl_err_t playlist_remove_missing(void) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < playlist.count; i++) {
+        n += (uint32_t) map_get(missing_map, i);
+    }
+    if (n == 0) {
+        return PL_OK;
+    }
+    return rewrite(NO_INDEX, NO_INDEX, NO_INDEX, missing_map);
 }
 
 /* ---------------------------------------------------------------------- */
