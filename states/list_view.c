@@ -79,6 +79,20 @@ static void draw_centred(const char *s, uint8_t row) {
     graphics_draw_line_chars((char *) s, row, x, n);
 }
 
+void ui_confirm(const char *question, const char *subject, int yes_selected) {
+    graphics_clear();
+    draw_centred(question, 1);
+    if (subject) {
+        draw_centred(subject, 2);
+    }
+    const uint8_t x = 52;
+    graphics_draw_line_chars("No", 4, x, 2);
+    graphics_draw_line_chars("Yes", 5, x, 3);
+    graphics_draw_line_chars(">", yes_selected ? 5 : 4,
+        (uint8_t) (x - 2U * GRAPHICS_CHAR_W), 1);
+    display_update();
+}
+
 void ui_message(const char *line1, const char *line2) {
     graphics_clear();
     if (line1) {

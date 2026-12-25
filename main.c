@@ -69,6 +69,10 @@ void system_init(void) {
     if (pl_dir_ensure() != PL_OK) {
         printf("couldn't create %s (SD write failed?)\r\n", PLAYLIST_DIR);
     }
+    /* Finish or undo playlist rewrites interrupted by a power loss. */
+    if (pl_recover() != PL_OK) {
+        printf("playlist recovery failed\r\n");
+    }
     ctx.status = 1;     /* first entry to state flag. */
 
     ctx.execute = ff_nav_main;  // TODO: hook to ff_nav_main() later

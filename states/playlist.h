@@ -78,6 +78,22 @@ pl_err_t playlist_create_next(char *out, size_t len);
 /* Delete PLAYLIST_DIR/file. */
 pl_err_t playlist_delete(const char *file);
 
+/* Remove entry i from the opened playlist / swap entry i with its
+    neighbour (dir = -1 up, +1 down). Both rewrite the file safely:
+        write name.tmp, close it, delete name.m3u, rename name.tmp
+    so a crash at any point leaves either the old or the new file (plus at
+    most a .tmp that pl_recover() resolves). Comment lines directly above an
+    entry (#EXTINF) move with it; a BOM and #EXTM3U header stay on top.
+    The playlist is re-indexed afterwards. */
+pl_err_t playlist_remove(uint32_t i);
+pl_err_t playlist_move(uint32_t i, int dir);
+
+/* Boot-time cleanup of interrupted rewrites in PLAYLIST_DIR:
+    name.tmp without name.m3u -> rename it (the .tmp is complete: the old
+    file is only deleted after the .tmp is closed); both present -> delete
+    the .tmp (the .m3u is the intact old version). */
+pl_err_t pl_recover(void);
+
 /* --- helpers --- */
 
 /* Pointer to the last path component (the file name) inside path. */

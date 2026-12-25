@@ -11,6 +11,7 @@ playlist_t playlist;
 /* Static: FIL embeds a 512-byte sector buffer, too big for button-callback
     stacks. Every function opens and closes it, so it is never left open. */
 static FIL pl_file;
+static FIL tmp_file;    /* rewrite target */
 static unsigned char chunk[512];
 
 /* ---------------------------------------------------------------------- */
@@ -492,4 +493,258 @@ pl_err_t playlist_delete(const char *file) {
         return PL_ERR_IO;
     }
     return PL_OK;
+}
+
+/* ---------------------------------------------------------------------- */
+/* safe rewrite                                                           */
+/* ---------------------------------------------------------------------- */
+
+#define TMP_EXT     ".tmp"
+#define NO_INDEX    (0xFFFFFFFFU)
+
+/* "x.m3u" <-> "x.tmp" (any case of the source extension). */
+static pl_err_t swap_ext(const char *name, const char *from, const char *to,
+    char *out, size_t len) {
+    size_t n = strlen(name), f = strlen(from);
+    if (!ends_with(name, from) || n - f + strlen(to) + 1U > len) {
+        return PL_ERR_NAME;
+    }
+    memcpy(out, name, n - f);
+    strcpy(out + (n - f), to);
+    return PL_OK;
+}
+
+/* Offset just past the '\n' that ends the line containing off (or size). */
+static FRESULT line_end(uint32_t off, uint32_t size, uint32_t *end) {
+    uint32_t pos = off;
+    UINT got = 0;
+    while (pos < size) {
+        FRESULT fr = f_lseek(&pl_file, pos);
+        if (fr == FR_OK) {
+            fr = f_read(&pl_file, chunk, sizeof(chunk), &got);
+        }
+        if (fr != FR_OK) {
+            return fr;
+        }
+        if (got == 0) {
+            break;
+        }
+        for (UINT i = 0; i < got; i++) {
+            if (chunk[i] == '\n') {
+                *end = pos + i + 1U;
+                return FR_OK;
+            }
+        }
+        pos += got;
+    }
+    *end = size;
+    return FR_OK;
+}
+
+/* Copy source bytes [a, b) to tmp_file; optionally make sure they end in a
+    newline (an entry that was the last line may lack one). */
+static FRESULT copy_range(uint32_t a, uint32_t b, int ensure_newline) {
+    unsigned char last = '\n';
+    FRESULT fr = f_lseek(&pl_file, a);
+    while (fr == FR_OK && a < b) {
+        UINT want = (b - a > sizeof(chunk)) ? (UINT) sizeof(chunk)
+                                            : (UINT) (b - a);
+        UINT got = 0;
+        fr = f_read(&pl_file, chunk, want, &got);
+        if (fr == FR_OK && got != want) {
+            fr = FR_INT_ERR;
+        }
+        if (fr == FR_OK) {
+            fr = write_all(&tmp_file, chunk, got);
+            last = chunk[got - 1U];
+            a += got;
+        }
+    }
+    if (fr == FR_OK && ensure_newline && last != '\n') {
+        fr = write_all(&tmp_file, "\n", 1);
+    }
+    return fr;
+}
+
+/* Byte range [start, end) of entry idx's block: its path line plus the
+    comment/blank lines between it and the previous entry. */
+static FRESULT block_range(uint32_t idx, uint32_t body, uint32_t size,
+    uint32_t *start, uint32_t *end) {
+    FRESULT fr = FR_OK;
+    *start = body;
+    if (idx > 0) {
+        fr = line_end(playlist.off[idx - 1U], size, start);
+    }
+    if (fr == FR_OK) {
+        fr = line_end(playlist.off[idx], size, end);
+    }
+    return fr;
+}
+
+/* Write the opened playlist to name.tmp with entry `skip` left out and
+    entries swap_a/swap_b exchanged (NO_INDEX for none), then replace the
+    original. */
+static pl_err_t rewrite(uint32_t skip, uint32_t swap_a, uint32_t swap_b) {
+    char file[PLAYLIST_NAME_MAX], tmp[PLAYLIST_NAME_MAX];
+    char src_path[PLAYLIST_PATH_MAX], tmp_path[PLAYLIST_PATH_MAX];
+    FRESULT fr;
+
+    strcpy(file, playlist.file);
+    if (swap_ext(file, PLAYLIST_EXT, TMP_EXT, tmp, sizeof(tmp)) != PL_OK ||
+        join_path(PLAYLIST_DIR, file, src_path, sizeof(src_path)) != PL_OK ||
+        join_path(PLAYLIST_DIR, tmp, tmp_path, sizeof(tmp_path)) != PL_OK) {
+        return PL_ERR_NAME;
+    }
+
+    if (f_open(&pl_file, src_path, FA_READ) != FR_OK) {
+        return PL_ERR_IO;
+    }
+    fr = f_open(&tmp_file, tmp_path, FA_CREATE_ALWAYS | FA_WRITE);
+    if (fr != FR_OK) {
+        f_close(&pl_file);
+        printf("rewrite: create %s failed: %d\r\n", tmp_path, (int) fr);
+        return PL_ERR_IO;
+    }
+
+    uint32_t size = (uint32_t) f_size(&pl_file);
+    uint32_t body = 0;          /* where entry 0's block may start */
+    UINT got = 0;
+
+    /* Keep a BOM and an #EXTM3U header line at the top. */
+    fr = f_read(&pl_file, chunk, 10, &got);
+    if (fr == FR_OK) {
+        if (got >= 3U && chunk[0] == 0xEFU && chunk[1] == 0xBBU &&
+            chunk[2] == 0xBFU) {
+            body = 3;
+        }
+        if (got >= body + 7U && memcmp(chunk + body, "#EXTM3U", 7) == 0) {
+            fr = line_end(body, size, &body);
+        }
+    }
+    if (fr == FR_OK) {
+        fr = copy_range(0, body, body > 3U);
+    }
+
+    /* Entries in their new order, each with its comment lines. */
+    for (uint32_t k = 0; fr == FR_OK && k < playlist.count; k++) {
+        uint32_t idx = (k == swap_a) ? swap_b : (k == swap_b) ? swap_a : k;
+        if (idx == skip) {
+            continue;
+        }
+        uint32_t a = 0, b = 0;
+        fr = block_range(idx, body, size, &a, &b);
+        if (fr == FR_OK) {
+            fr = copy_range(a, b, 1);
+        }
+    }
+
+    /* Anything after the last entry (trailing comments, entries beyond the
+        index limit) stays at the end. */
+    if (fr == FR_OK && playlist.count > 0) {
+        uint32_t tail = 0;
+        fr = line_end(playlist.off[playlist.count - 1U], size, &tail);
+        if (fr == FR_OK) {
+            fr = copy_range(tail, size, 0);
+        }
+    }
+
+    /* Close both; tmp_file's close is what commits it to the card. */
+    FRESULT fc_src = f_close(&pl_file);
+    FRESULT fc_tmp = f_close(&tmp_file);
+    if (fr == FR_OK) {
+        fr = (fc_tmp != FR_OK) ? fc_tmp : fc_src;
+    }
+    if (fr != FR_OK) {
+        printf("rewrite of %s failed: %d\r\n", file, (int) fr);
+        f_unlink(tmp_path);     /* original untouched */
+        return PL_ERR_IO;
+    }
+
+    /* Swap the files. Crash/failure from here on is resolved by
+        pl_recover(): .tmp + .m3u -> keep .m3u; only .tmp -> rename it. */
+    fr = f_unlink(src_path);
+    if (fr != FR_OK) {
+        printf("rewrite: unlink %s failed: %d\r\n", src_path, (int) fr);
+        f_unlink(tmp_path);
+        return PL_ERR_IO;
+    }
+    fr = f_rename(tmp_path, src_path);
+    if (fr != FR_OK) {
+        printf("rewrite: rename failed: %d (recovered at boot)\r\n", (int) fr);
+        return PL_ERR_IO;
+    }
+
+    return playlist_open(file);     /* re-index the new contents */
+}
+
+pl_err_t playlist_remove(uint32_t i) {
+    if (i >= playlist.count) {
+        return PL_ERR_NOT_FOUND;
+    }
+    return rewrite(i, NO_INDEX, NO_INDEX);
+}
+
+pl_err_t playlist_move(uint32_t i, int dir) {
+    if (i >= playlist.count || (dir < 0 && i == 0) ||
+        (dir > 0 && i + 1U >= playlist.count)) {
+        return PL_ERR_NOT_FOUND;
+    }
+    uint32_t j = (dir < 0) ? i - 1U : i + 1U;
+    return rewrite(NO_INDEX, i, j);
+}
+
+/* ---------------------------------------------------------------------- */
+/* boot recovery                                                          */
+/* ---------------------------------------------------------------------- */
+
+/* Find one visible *.tmp file in PLAYLIST_DIR. 1 if found. */
+static int find_tmp(char *out, size_t len) {
+    DIR dir;
+    FILINFO fno;
+    int found = 0;
+    if (f_opendir(&dir, PLAYLIST_DIR) != FR_OK) {
+        return 0;
+    }
+    while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
+        if (!(fno.fattrib & AM_DIR) && fno.fname[0] != '.' &&
+            ends_with(fno.fname, TMP_EXT) && strlen(fno.fname) < len) {
+            strcpy(out, fno.fname);
+            found = 1;
+            break;
+        }
+    }
+    f_closedir(&dir);
+    return found;
+}
+
+pl_err_t pl_recover(void) {
+    char tmp[PLAYLIST_NAME_MAX], m3u[PLAYLIST_NAME_MAX];
+    char tmp_path[PLAYLIST_PATH_MAX], m3u_path[PLAYLIST_PATH_MAX];
+    pl_err_t res = PL_OK;
+
+    /* Change the directory only between scans, never while iterating it.
+        Bounded in case a file can't be removed. */
+    for (int n = 0; n < 16 && find_tmp(tmp, sizeof(tmp)); n++) {
+        if (swap_ext(tmp, TMP_EXT, PLAYLIST_EXT, m3u, sizeof(m3u)) != PL_OK ||
+            join_path(PLAYLIST_DIR, tmp, tmp_path, sizeof(tmp_path)) != PL_OK ||
+            join_path(PLAYLIST_DIR, m3u, m3u_path, sizeof(m3u_path)) != PL_OK) {
+            return PL_ERR_NAME;
+        }
+        FILINFO fno;
+        FRESULT fr = f_stat(m3u_path, &fno);
+        if (fr == FR_OK) {
+            printf("recover: %s and %s both exist, deleting the .tmp\r\n",
+                tmp, m3u);
+            fr = f_unlink(tmp_path);
+        } else if (fr == FR_NO_FILE) {
+            printf("recover: renaming %s to %s\r\n", tmp, m3u);
+            fr = f_rename(tmp_path, m3u_path);
+        }
+        if (fr != FR_OK) {
+            printf("recover: %s failed: %d\r\n", tmp, (int) fr);
+            res = PL_ERR_IO;
+            break;
+        }
+    }
+    return res;
 }

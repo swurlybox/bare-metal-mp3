@@ -27,4 +27,8 @@ uint32_t list_view_down(uint32_t index, uint32_t count);
 /* Full-screen message (one or two centred lines), pushed immediately. */
 void ui_message(const char *line1, const char *line2);
 
+/* Confirmation screen: question and subject (e.g. a name) centred, then
+    "No" / "Yes" with a '>' on the selected one. */
+void ui_confirm(const char *question, const char *subject, int yes_selected);
+
 #endif
