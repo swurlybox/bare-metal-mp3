@@ -44,17 +44,100 @@ like pushing a boulder up a hill.
 
 # Features
 
-- Basic FAT32 Filesystem Navigation
-    - Up and Down buttons: cycle through directory contents.
-    - Select button: On a subdirectory, opens that subdirectory for viewing
-        (similar to cd). On a file, doesn't do anything special yet, but
-        if its a valid audio file (we'll stick with mp3), the system
-        will change into a media-playing state and play the audio.
-    - Cancel button: Go back to parent directory.
-- Audio Playback
-    - Upon selecting an mp3 file, audio playback will begin.
-    - Select button: Pauses/Plays the file.
-    - Cancel button: Go back to filesystem navigation.
+Controls follow one rule everywhere: Right opens options for the highlighted
+item, Cancel goes back. (Left opens the playlist menu from the browser and
+moves the cursor in the player; elsewhere it acts like Cancel.)
+
+## File browser
+
+- Shows folders and `.mp3` files only; hidden/system files and the
+    `/playlists` folder are left out.
+- Up/Down: move through the folder. Select: open a folder, or play a file.
+    Cancel: parent folder.
+- Right on a file: info screen with size, sample rate, bitrate, channels,
+    length, and whether the player can play it (and if not, why). Playable
+    files also get "Add to playlist".
+- Left: open the playlist menu.
+
+## Playlists
+
+- Playlist menu: Select on a playlist shows its tracks. Right on a playlist:
+    Play, or Delete playlist (asks No/Yes, No first).
+- Track list: Up/Down to move, Select to start playing from that track.
+    Right on a track: Remove (asks No/Yes), Move up, Move down.
+- Add to playlist (from the browser's info screen): pick a playlist, or
+    "New playlist" to create one (named Playlist 1, Playlist 2, ...). A song
+    that's already in the playlist isn't added twice.
+- Opening a playlist checks that every track still exists. If some don't
+    (for example after moving your music to another folder), it asks
+    "Remove missing?" (No first). Yes deletes those lines from the playlist;
+    No keeps them, and playback skips them.
+
+## Audio playback
+
+- Playback starts as soon as a file or playlist track is selected.
+- Screen: playlist position and name (or NOW PLAYING), track name, format,
+    PLAYING/PAUSED with elapsed/total time, and the control bar.
+- Control bar `|<  -10  >/||  +10  >|  loop`: Left/Right move the highlight
+    (starts on play/pause), Select presses the button, Cancel returns to the
+    track list (on the current track) or the file browser. Up/Down are unused.
+    - `|<` prev: in a playlist, restarts the song if more than 3 s in,
+        otherwise goes to the previous track. On a single file, back to the
+        start.
+    - `>|` next: next track; at the end of a playlist with loop off, stops
+        paused at the start of the last track. On a single file, acts as if
+        the song finished.
+    - `-10` / `+10`: seek 10 s back (not past the start) or forward (past
+        the end counts as the song finishing). Works while paused.
+    - loop: off / loop all / loop one in a playlist; off / loop one on a
+        single file. Loop one repeats the song; Next still moves on.
+- Tracks that are missing or can't be played are skipped.
+
+## Supported files
+
+- MPEG-1 Layer III, 48 kHz, stereo. Constant and variable bitrate both work.
+- Files are checked by their frame headers, not only the extension: 44.1 kHz,
+    mono, MPEG-2 and non-mp3 files are refused with a reason.
+- Seeking: CBR files seek to the frame (24 ms). VBR files use the seek table
+    in the Xing header (within ~1% of the song length). VBR files without
+    one fall back to the average bitrate and can be noticeably off.
+- Lengths come from the Xing/Info or VBRI header. Without one they're
+    estimated by sampling frames across the file.
+
+## Playlist files
+
+Playlists are plain `.m3u` text files in `/playlists` on the card (created at
+boot if missing), so they can also be made or edited on a PC:
+
+```
+#EXTM3U
+#EXTINF:215,Artist - Song
+/Music/Song.mp3
+/Music/Album/Other Song.mp3
+```
+
+- One path per line, from the card root, `/`-separated (a leading `/` and
+    `\` separators are also accepted). UTF-8, CRLF and a BOM are fine.
+- Blank lines and `#` lines are ignored. Up to 512 tracks per playlist;
+    lines longer than 255 characters are skipped.
+- Adding a song appends a line. Remove and reorder rewrite the file safely:
+    the new version is written to `name.tmp`, and only once it's complete is
+    `name.m3u` deleted and the `.tmp` renamed. A power loss at any point
+    leaves the old or the new playlist; leftovers are cleaned up at the next
+    boot. `#` comment lines above a track (like `#EXTINF`) move with it.
+- The card is only written while audio is stopped, so editing never causes
+    dropouts.
+
+## Serial console
+
+The UART console logs what the player is doing, which helps when a file
+misbehaves:
+- `open <path>: <kbps> CBR/VBR, start <offset>, exact/estimated length,
+    toc yes/no, <ms>`: what the file's headers say, on every track change.
+- `seek <ms> -> byte <offset> of <size>`: every -10/+10.
+- `skip <path>: <reason>`: tracks passed over during playback.
+- `recover: ...`: playlist rewrites finished or undone at boot.
+- `rewrite ... failed`: SD write errors while editing a playlist.
 
 # Notes / Considerations
 
@@ -63,7 +146,6 @@ can leave me some feedback by sending an email.
 
 There were a few things I wanted to implement, but haven't for whatever reason:
     - audio visualizer in playback state
-    - seeking forward and backward in a song
     - bluetooth support for audio
     - battery management system
 
