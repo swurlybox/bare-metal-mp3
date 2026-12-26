@@ -30,12 +30,15 @@ typedef struct {
     uint8_t mpeg1;          /* 1 = MPEG-1, 0 = MPEG-2/2.5 */
     uint8_t channels;       /* 1 or 2 */
     uint32_t sample_rate;   /* Hz */
-    uint32_t bitrate_kbps;  /* average with Xing/Info, else first frame */
+    uint32_t bitrate_kbps;  /* average over the stream (exact with a
+                                Xing/Info frame count, else sampled) */
     uint32_t audio_start;   /* file offset of the first frame (after ID3v2) */
     uint32_t file_size;     /* bytes */
     uint32_t frames;        /* from a Xing/Info header, 0 if none */
-    uint32_t duration_s;    /* exact with Xing/Info, else size/bitrate */
-    uint8_t vbr;            /* "Xing" header (encoders write "Info" for CBR) */
+    uint32_t duration_s;    /* exact with Xing/Info, else estimated */
+    uint8_t vbr;            /* bitrate varies. Measured, NOT taken from the
+                                "Xing"/"Info" label: some encoders write
+                                "Info" in VBR files */
     uint8_t has_toc;        /* toc[] valid */
     uint32_t xing_bytes;    /* stream size from the Xing header, 0 if none */
     uint8_t toc[100];       /* Xing seek table: toc[p] * stream / 256 is the

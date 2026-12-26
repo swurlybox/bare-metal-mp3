@@ -173,8 +173,14 @@ static uint32_t xing_parse(const unsigned char *h, uint32_t avail,
         return 0;
     }
     const unsigned char *x = h + off;
-    info->vbr = (memcmp(x, "Xing", 4) == 0);
-    if (!info->vbr && memcmp(x, "Info", 4) != 0) {
+    if (memcmp(x, "Xing", 4) != 0 && memcmp(x, "Info", 4) != 0) {
+        /* Fraunhofer's VBRI header instead: fixed spot, 32 bytes after
+            the frame header; bytes and frame count, no usable TOC here */
+        const unsigned char *v = h + 4U + 32U;
+        if (36U + 18U <= avail && memcmp(v, "VBRI", 4) == 0) {
+            info->xing_bytes = be32(v + 10);
+            return be32(v + 14);
+        }
         return 0;
     }
     /* flags, then each present field in order: frames, bytes, toc */
@@ -196,6 +202,55 @@ static uint32_t xing_parse(const unsigned char *h, uint32_t avail,
         info->has_toc = 1;
     }
     return frames;
+}
+
+/* Estimate the average frame size of a stream without a Xing/VBRI header
+    from runs of frames read at SAMPLE_POINTS places spread over the file,
+    then derive bitrate, frame count (left 0: it's not exact) and length. */
+#define SAMPLE_POINTS   (8U)
+static void sample_stream(FIL *fp, unsigned char *buf, uint32_t len,
+    mp3_info_t *info) {
+    uint32_t stream = info->file_size - info->audio_start;
+    uint64_t bytes = 0;
+    uint32_t nframes = 0, lo = 0xFFFFFFFFU, hi = 0;
+
+    for (uint32_t k = 0; k < SAMPLE_POINTS; k++) {
+        uint32_t at = info->audio_start +
+            (uint32_t) ((uint64_t) stream * (2U * k + 1U) / (2U * SAMPLE_POINTS));
+        UINT got = 0;
+        if (f_lseek(fp, at) != FR_OK ||
+            f_read(fp, buf, len, &got) != FR_OK) {
+            return;     /* keep the first-frame estimate */
+        }
+        uint32_t off = 0;
+        while (off + 4U <= got && !chain_ok(buf, got, off)) {
+            off++;
+        }
+        while (off + 4U <= got) {
+            uint32_t flen = frame_length(buf + off);
+            if (flen == 0 || off + flen > got) {
+                break;
+            }
+            uint32_t kbps = hdr_kbps(buf + off);
+            lo = (kbps < lo) ? kbps : lo;
+            hi = (kbps > hi) ? kbps : hi;
+            bytes += flen;
+            nframes++;
+            off += flen;
+        }
+    }
+    if (nframes == 0 || bytes == 0) {
+        return;
+    }
+    info->vbr = (hi != lo);
+    /* frames in stream ~ stream / avg frame size */
+    uint64_t est_frames = (uint64_t) stream * nframes / bytes;
+    uint64_t samples = est_frames * (info->mpeg1 ? 1152U : 576U);
+    if (samples) {
+        info->duration_s = (uint32_t) (samples / info->sample_rate);
+        info->bitrate_kbps = (uint32_t) ((uint64_t) stream *
+            info->sample_rate / (samples * 125U));
+    }
 }
 
 mp3_check_t mp3_check_file(const char *path, unsigned char *scratch,
@@ -259,16 +314,22 @@ mp3_check_t mp3_probe(const char *path, unsigned char *scratch,
             uint32_t audio = (file_size > info->audio_start) ?
                 file_size - info->audio_start : 0U;
             if (info->frames) {
-                /* exact length; for VBR the first frame's bitrate means
-                    nothing, so report the average instead */
+                /* exact length, so the exact average bitrate too. The file
+                    is CBR only if the first frame agrees with it (within
+                    2%); the header's own "Info"/"Xing" label can lie. */
                 uint64_t samples = (uint64_t) info->frames *
                     (info->mpeg1 ? 1152U : 576U);
                 info->duration_s = (uint32_t) (samples / info->sample_rate);
-                if (info->vbr) {
-                    info->bitrate_kbps = (uint32_t) ((uint64_t) audio *
-                        info->sample_rate / (samples * 125U));
+                uint32_t avg = (uint32_t) ((uint64_t) audio *
+                    info->sample_rate / (samples * 125U));
+                uint32_t first = info->bitrate_kbps;
+                uint32_t diff = (avg > first) ? avg - first : first - avg;
+                if (diff * 50U > first) {
+                    info->vbr = 1;
+                    info->bitrate_kbps = avg;
                 }
             } else {
+                /* first guess; refined by sample_stream() below */
                 info->duration_s = audio / (info->bitrate_kbps * 125U);
             }
         }
@@ -284,6 +345,12 @@ mp3_check_t mp3_probe(const char *path, unsigned char *scratch,
         break;
     }
 
+    /* No length header: the first frame's bitrate says nothing about a
+        VBR file, so measure the stream at several points instead. */
+    if (info && res == MP3_OK && info->frames == 0) {
+        sample_stream(&file, scratch, scratch_len, info);
+    }
+
 done:
     f_close(&file);
     return res;
@@ -294,6 +361,11 @@ uint32_t mp3_duration_ms(const mp3_info_t *info) {
         uint64_t samples = (uint64_t) info->frames *
             (info->mpeg1 ? 1152U : 576U);
         return (uint32_t) (samples * 1000U / info->sample_rate);
+    }
+    /* estimated: from the (sampled) average bitrate */
+    if (info->bitrate_kbps && info->file_size > info->audio_start) {
+        return (uint32_t) ((uint64_t) (info->file_size - info->audio_start) *
+            8U / info->bitrate_kbps);
     }
     return info->duration_s * 1000U;
 }

@@ -5,6 +5,49 @@ Newest entries at the top.
 
 ---
 
+## 2026-12-25: +10 s seeks made the clock run past the song length
+
+### Symptom
+
+A 2:21 song played straight through ended on 2:21. After pressing +10 a few
+times and letting it finish, the clock ended on 3:27/2:21.
+
+### Investigation
+
+- A clean play ending exactly on 2:21 meant the total was right (the file
+  has a Xing frame count) and the clock ran at true speed (it counts decoded
+  frames, and each frame waits for a free DMA block).
+- The clock only adds real playing time to the time a seek jumps to. So the
+  extra 66 s were audio heard twice: each seek landed *earlier* in the file
+  than the time it displayed.
+- `mp3_seek_offset()` used the Xing seek table only when the header said
+  "Xing" (VBR), and otherwise assumed CBR: offset = time x first-frame
+  bitrate. Some encoders write "Info" (the CBR marker) in VBR files. There
+  the first frame is just the header frame, whose bitrate has nothing to do
+  with the stream's average.
+- Reproduced on the host by relabelling a VBR test file "Xing" -> "Info":
+  seeks up to 22.5 s off on a 60 s file.
+
+### Fix
+
+- CBR vs VBR is measured, not read from the label: with a frame count the
+  exact average bitrate is stream bytes / length, and the file is CBR only
+  if the first frame agrees within 2%. VBR seeks use the table (or the true
+  average).
+- Files with no length header (found while testing: a 140 s VBR file probed
+  as 32 s) now get their bitrate and length from frames sampled at 8 points
+  in the file. The Fraunhofer "VBRI" header is read too.
+- The display never shows elapsed > total; each track open and each seek is
+  logged on the console.
+
+### Lessons learned
+
+- Headers describe what an encoder *claims*. When a value can be derived
+  from the data (average bitrate from size and frame count), check the claim.
+- "Clock ran long after seeking, but not without" pointed straight at the
+  time-to-byte mapping; reasoning from what the clock does and doesn't count
+  found it without a debugger.
+
 ## 2026-12-25: SD card writes could never have worked
 
 **Status:** Fixed (branch `claude`, playlist step 2). Needs hardware confirmation.

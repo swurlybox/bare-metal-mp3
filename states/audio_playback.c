@@ -142,7 +142,7 @@ static void fmt_time(char *out, size_t len, uint32_t s) {
 
 /* "PLAYING          1:23/4:56" */
 static void draw_status(void) {
-    char t[24], el[10], tot[10];
+    char t[40], el[16], tot[16];    /* sized for any uint32_t time */
     graphics_clear_row(ROW_STATUS);
     const char *s = (play_state == PLAYING) ? "PLAYING" : "PAUSED";
     graphics_draw_line_chars((char *) s, ROW_STATUS, 0, len8(s, 21));
@@ -150,7 +150,9 @@ static void draw_status(void) {
     pb.shown_s = elapsed_ms() / 1000U;
     fmt_time(el, sizeof(el), pb.shown_s);
     if (pb.total_ms) {
-        fmt_time(tot, sizeof(tot), pb.total_ms / 1000U);
+        /* an estimated length can be short: never show 3:27/2:21 */
+        uint32_t total_s = pb.total_ms / 1000U;
+        fmt_time(tot, sizeof(tot), total_s > pb.shown_s ? total_s : pb.shown_s);
         snprintf(t, sizeof(t), "%s/%s", el, tot);
     } else {
         snprintf(t, sizeof(t), "%s", el);
@@ -281,6 +283,11 @@ static int open_track(const char *path) {
     pb.file_open = 1;
     pb.mp3 = probe;
     pb.total_ms = mp3_duration_ms(&pb.mp3);
+    printf("open %s: %lukbps %s, start %lu, %s, toc %s, %lums\r\n", path,
+        (unsigned long) pb.mp3.bitrate_kbps, pb.mp3.vbr ? "VBR" : "CBR",
+        (unsigned long) pb.mp3.audio_start,
+        pb.mp3.frames ? "exact length" : "estimated length",
+        pb.mp3.has_toc ? "yes" : "no", (unsigned long) pb.total_ms);
     if (path != pb.path) {
         strncpy(pb.path, path, sizeof(pb.path) - 1U);
         pb.path[sizeof(pb.path) - 1U] = '\0';
@@ -305,6 +312,8 @@ static int seek_track(uint32_t ms) {
         return -1;
     }
     uint32_t off = mp3_seek_offset(&pb.mp3, ms);
+    printf("seek %lums -> byte %lu of %lu\r\n", (unsigned long) ms,
+        (unsigned long) off, (unsigned long) pb.mp3.file_size);
     if (off >= pb.mp3.file_size) {
         return 1;
     }
