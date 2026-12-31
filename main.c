@@ -129,7 +129,7 @@ int main(void) {
     for (;;) {
         status_led_blink(led, &timer);
         ctx.execute(NULL);              /* state-specific main */
-        /* do other work */
+        dac_poll_headphones();          /* speaker <-> headphones */
     }
     return 0;
 }

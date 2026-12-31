@@ -158,7 +158,7 @@ I haven't included diagrams yet, but I'll get to it soon (tm).
 - 4GB (SDHC) microSD card (anything higher than 32GB (SDXC) won't work)
 - I2C OLED display (SSD1306 driver)
 - TLV320DAC3100 audio DAC
-- wired earbuds, or a speaker
+- wired earbuds and/or a speaker (switches to the earbuds when plugged in)
 - red LED, w/ an accompanying LED protecting 68-ohm resistor
 - usbA to miniB cable for power
 - breadboard, whole lotta jumper wires

@@ -1,6 +1,7 @@
 #include "i2c.h"
 #include "rcc.h"
 #include "gpio.h"
+#include "systick.h"
 
 #include <stdio.h>  /* debugging */
 
@@ -122,6 +123,55 @@ void i2c_transmit(I2C_Handle *p, uint8_t address, uint8_t *data,
 
     /* Generate stop condition */
     i2c_stop(p);
+}
+
+/* Wait for an SR1 flag. Gives up on a NACK (AF, bit 10) or after ~2ms. */
+static int i2c_wait_sr1(I2C_Handle *p, uint32_t flag) {
+    uint32_t start = get_s_ticks();
+    while (!(p->SR1 & flag)) {
+        if ((p->SR1 & BIT(10)) || get_s_ticks() - start > 2U) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int i2c_read_reg(I2C_Handle *p, uint8_t address, uint8_t reg, uint8_t *out) {
+    uint32_t dummy;
+
+    /* A previous transfer's STOP must be finished before CR1 is written. */
+    uint32_t start = get_s_ticks();
+    while (p->CR1 & BIT(9)) {
+        if (get_s_ticks() - start > 2U) { return -1; }
+    }
+
+    /* Write the register number, without a stop condition. */
+    i2c_start(p);
+    if (i2c_wait_sr1(p, BIT(0)) != 0) { goto fail; }    /* SB */
+    i2c_write(p, (uint8_t) (address << 1));
+    if (i2c_wait_sr1(p, BIT(1)) != 0) { goto fail; }    /* ADDR */
+    dummy = p->SR2;
+    i2c_write(p, reg);
+    if (i2c_wait_sr1(p, BIT(2)) != 0) { goto fail; }    /* BTF */
+
+    /* Repeated start, then read a single byte: NACK must be set up before
+        ADDR is cleared, and STOP requested right after. */
+    i2c_start(p);
+    if (i2c_wait_sr1(p, BIT(0)) != 0) { goto fail; }
+    i2c_write(p, (uint8_t) ((address << 1) | 1U));
+    if (i2c_wait_sr1(p, BIT(1)) != 0) { goto fail; }
+    p->CR1 &= ~BIT(10);                                 /* ACK off */
+    dummy = p->SR2;
+    (void) dummy;
+    i2c_stop(p);
+    if (i2c_wait_sr1(p, BIT(6)) != 0) { return -1; }    /* RXNE */
+    *out = (uint8_t) p->DR;
+    return 0;
+
+fail:
+    p->SR1 &= ~BIT(10);     /* clear AF */
+    i2c_stop(p);
+    return -1;
 }
 
 static void i2c_start(I2C_Handle *p) {

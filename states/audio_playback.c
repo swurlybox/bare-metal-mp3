@@ -14,6 +14,7 @@
 #include "peripherals/systick.h"
 #include "device_drivers/SSD1306/graphics_lib.h"
 #include "device_drivers/SSD1306/ssd1306_driver.h"
+#include "device_drivers/TLV320DAC3100/tlv320dac3100_driver.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -42,6 +43,7 @@
 
 audio_player_t audio_player;
 static uint8_t play_state = PAUSED;
+static uint8_t amps_on = 0;     /* output amps unmuted (off after dac_init) */
 
 typedef enum { SRC_SINGLE = 0, SRC_PLAYLIST } src_t;
 typedef enum { LOOP_OFF = 0, LOOP_ALL, LOOP_ONE } loop_t;
@@ -247,12 +249,28 @@ static void silence_pcm(void) {
     audio_player.pcm1.status = DATA_R;
 }
 
+/* Stop I2S with the output amps muted. The mute only takes effect while I2S
+    is clocking the DAC, so it may have to be started again briefly. */
+static void stop_muted(void) {
+    if (amps_on) {
+        i2s3_start();
+        dac_mute(1);
+        delay(DAC_MUTE_MS);
+        amps_on = 0;
+    }
+    i2s3_stop();
+}
+
 static void set_playing(uint8_t playing) {
     play_state = playing ? PLAYING : PAUSED;
     if (playing) {
         i2s3_start();
+        if (!amps_on) {
+            dac_mute(0);
+            amps_on = 1;
+        }
     } else {
-        i2s3_stop();
+        stop_muted();
     }
 }
 
@@ -360,7 +378,7 @@ static int open_from(int32_t start, int32_t dir, int wrap) {
 
 /* Leave playback for wherever it was started from. */
 static void leave_state(void) {
-    i2s3_stop();
+    stop_muted();
     play_state = PAUSED;
     close_track();
     silence_pcm();

@@ -20,4 +20,8 @@ void i2c3_init(void);
 void i2c_transmit(I2C_Handle *ptr, uint8_t address, uint8_t *data,
     uint32_t data_size);
 
+/* Read one 8-bit device register. Returns 0 on success, -1 on a NACK or
+    timeout (*out untouched). Never blocks for more than a few ms. */
+int i2c_read_reg(I2C_Handle *ptr, uint8_t address, uint8_t reg, uint8_t *out);
+
 #endif
